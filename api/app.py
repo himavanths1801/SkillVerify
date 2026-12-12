@@ -22,8 +22,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from skillverify import is_valid_username
 
 from api import errors, pipeline, settings
+from api.assessments import AssessmentError, AssessmentManager
 from api.jobs import JobManager, StoreFullError
 from api.questions import QuestionError, QuestionManager
+from api.runner import NullRunner
 
 log = logging.getLogger("skillverify.api")
 
@@ -104,11 +106,16 @@ def create_app(deps: Optional[pipeline.Dependencies] = None) -> FastAPI:
     chain = deps.chain
     question_chain = deps.question_chain
     questions = QuestionManager(manager, deps)
+    runner = deps.runner if deps.runner is not None else NullRunner()
+    assessments = AssessmentManager(manager, questions, deps.store, runner)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         if deps.store is not None:  # server start: saved results older than SAVED_RESULTS_DAYS are deleted
             deps.store.purge(settings.saved_results_days())
+            assessments.purge(settings.saved_results_days())
+        assessments.recover()  # an assessment that ran out of time while the server was down is submitted now
+        await run_in_threadpool(runner.cleanup)  # containers a crash left behind (a failure is only logged)
         yield
         manager.shutdown()
         questions.shutdown()
@@ -116,7 +123,8 @@ def create_app(deps: Optional[pipeline.Dependencies] = None) -> FastAPI:
     app = FastAPI(title="SkillVerify API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.jobs = manager
     app.state.questions = questions
-    app.add_middleware(CORSMiddleware, allow_origins=list(settings.ALLOWED_ORIGINS), allow_methods=["GET", "POST"],
+    app.state.assessments = assessments
+    app.add_middleware(CORSMiddleware, allow_origins=list(settings.ALLOWED_ORIGINS), allow_methods=["GET", "POST", "PUT"],
                        allow_headers=["Content-Type"], allow_credentials=False)
 
     @app.exception_handler(RequestValidationError)
@@ -146,7 +154,8 @@ def create_app(deps: Optional[pipeline.Dependencies] = None) -> FastAPI:
                 "questions_model_chain": list(question_chain.models),
                 "questions_models": question_chain.snapshot(),
                 "limits": {name: value for name, value in settings.limits().items() if name in HEALTH_LIMITS},
-                "storage": {"enabled": deps.store is not None and deps.store.enabled}}
+                "storage": {"enabled": deps.store is not None and deps.store.enabled},
+                "sandbox": await run_in_threadpool(lambda: runner.availability().health())}
 
     @app.post("/api/analyses", status_code=202)
     async def create_analysis(jd_text: Optional[str] = Form(None), jd_file: Optional[UploadFile] = File(None),
@@ -224,6 +233,45 @@ def create_app(deps: Optional[pipeline.Dependencies] = None) -> FastAPI:
         if questions.snapshot(job_id) is None:
             return _not_found()
         return await run_in_threadpool(questions.replace, job_id, after)  # writes with a model: keep the event loop free
+
+    # -- assessments and student sessions ------------------------------------------------------------
+    @app.exception_handler(AssessmentError)
+    async def assessment_problem(_: Request, exc: AssessmentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content={"error": exc.error})
+
+    async def _json_body(request: Request) -> object:
+        try:
+            return json.loads(await request.body())
+        except ValueError:
+            return None
+
+    @app.post("/api/analyses/{job_id}/assessments", status_code=201)
+    async def create_assessment(job_id: str, request: Request):
+        return assessments.create(job_id, await _json_body(request))
+
+    @app.get("/api/assessments/{assessment_id}")
+    async def get_assessment(assessment_id: str):
+        return assessments.status(assessment_id)
+
+    @app.get("/api/student/{token}")
+    async def student_get(token: str):
+        return await run_in_threadpool(assessments.get, token)  # can_run may ask Docker (cached): keep the loop free
+
+    @app.post("/api/student/{token}/start")
+    async def student_start(token: str):
+        return await run_in_threadpool(assessments.start, token)
+
+    @app.put("/api/student/{token}/answers/{question_id}")
+    async def student_save(token: str, question_id: str, request: Request):
+        return assessments.save_answer(token, question_id, await _json_body(request))
+
+    @app.post("/api/student/{token}/submit")
+    async def student_submit(token: str):
+        return assessments.submit(token)
+
+    @app.post("/api/student/{token}/run")
+    async def student_run(token: str, request: Request):
+        return await run_in_threadpool(assessments.run, token, await _json_body(request))  # a run takes seconds
 
     return app
 

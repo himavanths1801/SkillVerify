@@ -35,6 +35,8 @@ DEFAULT_READING_MAX_WAIT_SECONDS = 20      # when every reading model is resting
 READING_MAX_WAIT_RANGE = (0, 60)
 DEFAULT_QUESTIONS_MAX_OUTPUT_TOKENS = 0    # 0: send no output cap to Groq (its own default applies), as before
 QUESTIONS_MAX_OUTPUT_TOKENS_RANGE = (500, 8000)  # a value set in QUESTIONS_MAX_OUTPUT_TOKENS must be inside this range
+DEFAULT_ASSESSMENT_LINK_DAYS = 7          # how long a student link can be used to START an assessment
+ASSESSMENT_LINK_DAYS_RANGE = (1, 30)
 DEFAULT_SAVED_RESULTS_DAYS = 14
 SAVED_RESULTS_DAYS_RANGE = (1, 90)
 DATA_DIR_VARIABLE = "SKILLVERIFY_DATA_DIR"
@@ -154,6 +156,7 @@ _SETTINGS = (  # (key in the limits dict, environment variable, default, allowed
     ("reading_max_wait_seconds", "READING_MAX_WAIT_SECONDS", DEFAULT_READING_MAX_WAIT_SECONDS, READING_MAX_WAIT_RANGE),
     ("questions_max_output_tokens", "QUESTIONS_MAX_OUTPUT_TOKENS", DEFAULT_QUESTIONS_MAX_OUTPUT_TOKENS,
      QUESTIONS_MAX_OUTPUT_TOKENS_RANGE),
+    ("assessment_link_days", "ASSESSMENT_LINK_DAYS", DEFAULT_ASSESSMENT_LINK_DAYS, ASSESSMENT_LINK_DAYS_RANGE),
     ("saved_results_days", "SAVED_RESULTS_DAYS", DEFAULT_SAVED_RESULTS_DAYS, SAVED_RESULTS_DAYS_RANGE),
 )
 
@@ -196,6 +199,7 @@ def reset_limits() -> None:
     global _limits_cache
     with _limits_lock:
         _limits_cache = None
+    reset_sandbox()  # after the block: the lock is not re-entrant
 
 
 def analysis_timeout_seconds() -> float:
@@ -231,6 +235,10 @@ def questions_max_output_tokens() -> int:
     return limits()["questions_max_output_tokens"]
 
 
+def assessment_link_days() -> int:
+    return limits()["assessment_link_days"]
+
+
 def saved_results_days() -> int:
     return limits()["saved_results_days"]
 
@@ -240,3 +248,71 @@ def data_dir() -> Path:
     load_dotenv()
     raw = (os.environ.get(DATA_DIR_VARIABLE) or "").strip()
     return Path(raw) if raw else Path(__file__).resolve().parent / DEFAULT_DATA_DIR
+
+
+# --------------------------------------------------------------------------
+# the code runner (Docker sandbox). Same rules as the limits above: read lazily, a missing, non-numeric or
+# out-of-range value is the default with ONE plain log line that never prints the value.
+# --------------------------------------------------------------------------
+IMAGE_NAME = re.compile(r"[a-z0-9._/:-]+")   # a conservative Docker image reference
+_SANDBOX_NUMBERS = (  # (key, environment variable, default, (low, high), type)
+    ("memory_mb", "SANDBOX_MEMORY_MB", 128, (64, 512), int),
+    ("cpus", "SANDBOX_CPUS", 0.5, (0.25, 2.0), float),
+    ("timeout_seconds", "RUN_TIMEOUT_SECONDS", 10, (2, 30), int),
+    ("max_output_chars", "RUN_MAX_OUTPUT_CHARS", 20000, (1000, 100000), int),
+    ("max_concurrent", "SANDBOX_MAX_CONCURRENT", 2, (1, 8), int),
+    ("min_gap_seconds", "RUN_MIN_GAP_SECONDS", 2, (0, 30), int),
+    ("max_per_assessment", "RUN_MAX_PER_ASSESSMENT", 60, (5, 500), int),
+    ("compile_extra_seconds", "COMPILE_EXTRA_SECONDS", 10, (0, 30), int),  # added to the time limit of compiled languages
+)
+_TRUE, _FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
+
+
+def load_sandbox(environ: Mapping[str, str], images: Mapping[str, str]) -> dict:
+    """The code runner's settings. ``images`` maps each image setting name to its default image."""
+    values: dict = {}
+    raw = (environ.get("SANDBOX_ENABLED") or "").strip().lower()
+    values["enabled"] = raw not in _FALSE
+    if raw and raw not in _TRUE + _FALSE:
+        _log.warning("Ignored an invalid SANDBOX_ENABLED setting (use true or false); using the default.")
+    for key, variable, default, (low, high), kind in _SANDBOX_NUMBERS:
+        text = (environ.get(variable) or "").strip()
+        value = default
+        if text:
+            try:
+                number = kind(text)
+            except ValueError:
+                number = None
+            if number is not None and low <= number <= high:  # nan and inf fail this comparison
+                value = number
+            else:
+                _log.warning("Ignored an invalid %s setting (allowed %s to %s); using the default.", variable, low, high)
+        values[key] = value
+    chosen = {}
+    for variable, default in images.items():
+        text = (environ.get(variable) or "").strip()
+        if text and IMAGE_NAME.fullmatch(text) is None:
+            _log.warning("Ignored an invalid %s setting (an image name); using the default.", variable)
+            text = ""
+        chosen[variable] = text or default
+    values["images"] = chosen
+    return values
+
+
+_sandbox_cache: Optional[dict] = None
+
+
+def sandbox(images: Mapping[str, str]) -> dict:
+    global _sandbox_cache
+    with _limits_lock:
+        if _sandbox_cache is None:
+            load_dotenv()  # real environment variables win over the .env file
+            _sandbox_cache = load_sandbox(os.environ, images)
+        return _sandbox_cache
+
+
+def reset_sandbox() -> None:
+    """Forget the loaded sandbox values (tests, or after the environment changed)."""
+    global _sandbox_cache
+    with _limits_lock:
+        _sandbox_cache = None

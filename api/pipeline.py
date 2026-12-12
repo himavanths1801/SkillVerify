@@ -24,6 +24,7 @@ from skillverify.tech_scanner import TechScannerError
 
 from api import errors, meta, pacing, reading, repocap, settings, storage
 from api.models import ModelChain
+from api.runner import DockerRunner, Runner
 from skillverify_questions.gemini_questions import QuestionGemini
 from skillverify_questions.github_files import GitHubFiles
 from skillverify_questions.groq_provider import GroqProvider
@@ -75,6 +76,8 @@ class Dependencies:
     # The Gemini provider the question writer uses (reads answers tolerantly, names why one was unusable). None: it
     # uses ``provider_factory``, as the reading chain always does.
     question_provider_factory: Optional[Callable[..., Any]] = None
+    # Runs the student's code (Python and JavaScript, in Docker). None: no runner, the Run button stays off.
+    runner: Optional[Runner] = None
 
     @property
     def question_chain(self) -> ModelChain:
@@ -99,6 +102,7 @@ def default_dependencies() -> Dependencies:
         chain=ModelChain(loader=settings.load_reading_chain),  # reads the CV and job description (Gemini unless the owner adds Groq)
         questions_chain=ModelChain(loader=settings.load_questions_chain),
         store=storage.Store(settings.data_dir),  # opens the file the first time it is used, never on import
+        runner=DockerRunner(),  # talks to Docker only when asked (never on import)
     )
 
 

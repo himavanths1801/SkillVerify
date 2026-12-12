@@ -104,7 +104,7 @@ class Env:
     """An app wired to fakes, plus a client."""
 
     def __init__(self, provider=None, validator=None, scanner=None, provider_factory=None, validator_factory=None,
-                 chain=None, files_factory=None, questions_chain=None, groq_factory=None, store=None):
+                 chain=None, files_factory=None, questions_chain=None, groq_factory=None, store=None, runner=None):
         self.provider = provider or FakeProvider()
         self.validator = validator or FakeValidator()
         self.scanner = scanner or FakeScanner()
@@ -115,6 +115,7 @@ class Env:
             chain=chain or ModelChain(CHAIN),
             questions_chain=questions_chain,
             store=store,
+            runner=runner,
             groq_factory=groq_factory or (lambda name: pytest.fail("the question code reached for Groq")),
             files_client_factory=files_factory or (lambda: pytest.fail("the question code reached for GitHub")))
         self.app = create_app(deps)

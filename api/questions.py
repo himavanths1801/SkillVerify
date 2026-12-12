@@ -55,6 +55,7 @@ class QuestionJob:
     fingerprint: Optional[str] = None
     skip_cache: bool = False  # "regenerate": the question-set cache is not used for this run
     replaced: int = 0         # replacement questions saved beside the run (they count in the result the screen shows)
+    replacements: list = field(default_factory=list)  # the replacement entries themselves (also saved beside the run)
     busy: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -250,7 +251,7 @@ class QuestionManager:
         if row is None:
             return None
         job = QuestionJob(meta={**_meta(), **row["meta"]}, fingerprint=row["fingerprint"], stage=service.STAGE_CHECKING,
-                          replaced=len(row["replacements"]))
+                          replaced=len(row["replacements"]), replacements=list(row["replacements"]))
         if row["status"] == "partial":  # ended early: a retry continues from the questions it has
             job.state, job.error = FAILED, row["error"]
             job.partial = service.state_from_result(row["result"], row["replacements"], row["meta"])
@@ -314,6 +315,20 @@ class QuestionManager:
             return {"id": analysis_id, "state": job.state, "stage": job.stage, "result": result,
                     "error": job.error, "meta": copy.deepcopy(job.meta)}
 
+    def pool(self, analysis_id: str) -> Optional[list[dict]]:
+        """Every question a recruiter can choose from (the run's own, then the saved replacements), or None while the
+        questions are not finished. Copies: nothing here can change the saved run."""
+        if self._gone(analysis_id):
+            return None
+        job = self._job(analysis_id)
+        with self._lock:
+            if job is None or job.state != DONE or job.result is None:
+                return None
+            found = [copy.deepcopy(q) for q in job.result.get("questions", []) if isinstance(q, dict)]
+            found += [copy.deepcopy(r["question"]) for r in job.replacements
+                      if isinstance(r, dict) and isinstance(r.get("question"), dict)]
+            return found
+
     # -- starting ---------------------------------------------------------------------------------
     def start(self, analysis_id: str, regenerate: bool = False) -> dict:
         analysis = self._analyses.snapshot(analysis_id)
@@ -332,6 +347,7 @@ class QuestionManager:
                 existing.meta = _meta()
                 existing.prepared = existing.run_state = existing.partial = None
                 existing.fingerprint, existing.skip_cache, existing.replaced = fingerprint, True, 0
+                existing.replacements = []
                 existing.attempt += 1
                 attempt = existing.attempt
             self._submit(analysis_id, attempt)
@@ -523,6 +539,7 @@ class QuestionManager:
         question, skipped = outcome
         with self._lock:
             job.replaced += 1  # the result the screen shows now counts this question
+            job.replacements.append({"after": after, "question": copy.deepcopy(question)})
             job.meta.update(self._final_meta(provider, job.run_state))
             meta = copy.deepcopy(job.meta)
         if self._store is not None:  # the saved run learns about the replacement (which file it used, who wrote it)

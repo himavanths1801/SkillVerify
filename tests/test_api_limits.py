@@ -12,8 +12,8 @@ from api.jobs import JobManager
 
 DEFAULT_LIMITS = {"analysis_timeout_seconds": 360, "questions_timeout_seconds": 360, "scan_max_repos": 30,
                   "questions_min_gap_seconds": 3, "questions_max_wait_seconds": 25, "reading_min_gap_seconds": 2,
-                  "reading_max_wait_seconds": 20, "questions_max_output_tokens": 0, "saved_results_days": 14}
-HEALTH_LIMITS = {name: value for name, value in DEFAULT_LIMITS.items() if name != "saved_results_days"}
+                  "reading_max_wait_seconds": 20, "questions_max_output_tokens": 0, "assessment_link_days": 7, "saved_results_days": 14}
+HEALTH_LIMITS = {name: value for name, value in DEFAULT_LIMITS.items() if name not in ("saved_results_days", "assessment_link_days")}
 
 
 # --------------------------------------------------------------------------

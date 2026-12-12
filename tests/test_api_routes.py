@@ -270,7 +270,7 @@ def test_cors_preflight(env):
     allowed = env.client.request("OPTIONS", "/api/analyses", headers={
         "Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
     assert allowed.status == 200 and allowed.headers["access-control-allow-origin"] == "http://localhost:5173"
-    assert set(allowed.headers["access-control-allow-methods"].replace(" ", "").split(",")) == {"GET", "POST"}
+    assert set(allowed.headers["access-control-allow-methods"].replace(" ", "").split(",")) == {"GET", "POST", "PUT"}
     refused = env.client.request("OPTIONS", "/api/analyses", headers={
         "Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
     assert "access-control-allow-origin" not in refused.headers

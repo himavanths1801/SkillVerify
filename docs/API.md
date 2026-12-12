@@ -49,10 +49,11 @@ CORS allows only `http://localhost:5173` and `http://127.0.0.1:5173` (GET and PO
  "limits": {"analysis_timeout_seconds": 360, "questions_timeout_seconds": 360, "scan_max_repos": 30,
             "questions_min_gap_seconds": 3, "questions_max_wait_seconds": 25,
             "reading_min_gap_seconds": 2, "reading_max_wait_seconds": 20, "questions_max_output_tokens": 0},
- "storage": {"enabled": true}}
+ "storage": {"enabled": true},
+ "sandbox": {"enabled": true, "available": true, "languages": {"python": true, "javascript": true}, "reason": null}}
 ```
 
-`storage.enabled` says whether saved results are on (see "Model chain and saved results"). Booleans only for the keys (`groq_key_set` too); a key or token value is never returned. `reading_model_chain` and
+`sandbox` is the code runner's state (booleans and codes only, see "Code runner"). `storage.enabled` says whether saved results are on (see "Model chain and saved results"). Booleans only for the keys (`groq_key_set` too); a key or token value is never returned. `reading_model_chain` and
 `reading_models` are the chain that reads the job description and the CV (see "Reading chain"); `model_chain` and
 `models` are the same chain under their older names; `questions_model_chain` and `questions_models` are the
 question writer's chain, which can start with Groq (see "Groq first for questions"). `limits` holds numbers only (see "Time limits
@@ -629,3 +630,282 @@ Leave out `github_username` to use the one found in the CV. If the job failed wi
 ```bash
 curl -s -X POST http://localhost:8000/api/analyses/<id>/retry
 ```
+
+
+## Assessments and student sessions
+
+After the recruiter approves questions, "Create Assessment" saves them as a **locked snapshot** and returns a student
+link. The student opens it, presses Start (one overall timer begins), writes code per question (autosaved) and submits.
+The recruiter sees the status. Running code and grading are NOT part of this step (`POST .../run` exists but answers
+`{"status": "unavailable"}`).
+
+### What was found (Step 0)
+
+- **The saved question run.** A finished run is `{status, message, questions[], skipped_skills, dropped, counts, ...}`.
+  A question has `id` (`q_xxxxxxxx`), `kind` (`write_code` or `fix_code`), `question` (the text), `language`,
+  `starter_code`, `reference_notes`, an optional `failing_example` and a `why` object (`repo`, `path`, `skill`, `tier`,
+  `claimed`, `top_ranked`, `reason`, `symbols`). Replacement questions are saved BESIDE the run (`question_runs.replacements`,
+  each `{"after", "question"}`); the run itself is never rewritten. The website holds "approved" and "edited text" only in
+  its own state: nothing about them reached the server before this step.
+- **Storage.** One SQLite file (`api/_data/skillverify.sqlite3`), opened lazily behind one lock, every method in one
+  transaction; any storage error switches the store off with ONE plain log line and every method then does nothing and
+  returns "nothing found" (so a request never fails because of storage). Retention follows `SAVED_RESULTS_DAYS`, applied
+  at server start. The new tables follow the same pattern, and the manager keeps everything in memory too, writing
+  through to the store when it is on, so the whole flow also works without storage.
+- **Decision: how the server learns what was approved.** The create request carries the approved question ids and any
+  edited text per id; the server takes everything else from the saved run (and its saved replacements). Nothing from the
+  website is trusted for kind, starter code or language.
+
+### Recruiter routes
+
+`POST /api/analyses/{analysis_id}/assessments` (201) with
+`{"time_limit_minutes": 75, "questions": [{"id": "q_1a2b3c4d", "text": "<edited text, optional>"}, ...]}`:
+
+- 3 to 5 questions, no duplicates, every id in the saved run or its saved replacements. `time_limit_minutes` is
+  optional (default 15 per question; 5 to 300). The order of the list is the question number.
+- One assessment per analysis: a second create is `409 assessment_exists` with `error.assessment_id`.
+- Response: `{assessment_id, status: "not_started", student_path: "/student/<token>", expires_at, time_limit_minutes,
+  question_count, candidate_name, job_title}`.
+- The snapshot holds, per question, only: `number`, `id`, `kind`, `language` (tag), `text` (the edited text if sent, else
+  the original), `starter_code`. Candidate name and job title come from the analysis. The "why" material, reference
+  notes, failing example, repo, file path, skill and tier are NOT copied into any student table. Later changes to the saved
+  run never change an existing assessment.
+- **Language tag**, from the question's file extension: `python`, `javascript` (`.js .mjs .cjs`), `typescript` (`.ts`),
+  `jsx`, `tsx`, `java`, `sql`, `html` (`.html .htm`), `css` (`.css .scss .sass .less`), else `other` (for example a
+  notebook). A SQL question (its own `language` is `sql`) is `sql` whatever file it was cut from.
+
+`GET /api/assessments/{assessment_id}`: the same fields plus `status` (`not_started`, `in_progress`, `submitted`),
+`started_at`, `submitted_at` (ISO or null), `seconds_left` (only in progress, from the server clock, rounded up; else
+null), `submitted_automatically` (true when the time ran out) and `answers_with_code` (how many questions have saved
+code that is not empty and not just the starter code). It never returns question text or answer code. It also carries
+`student_path` again, so the recruiter can copy the link. Unknown id: `404 assessment_not_found`.
+
+### Student routes (`/api/student/{token}`; the token is the only credential)
+
+| Route | Result |
+|---|---|
+| `GET` | Before start `{state: "not_started", first_name, job_title, question_count, time_limit_minutes}` (no questions). After start the same with `state: "in_progress"`, `seconds_left` and `questions`. After submit `{state: "submitted"}`. |
+| `POST .../start` | Sets `started_at` once (a second call changes nothing and does not restart the timer); `deadline = started_at + time_limit`. Returns the in-progress payload. The 7-day expiry applies only before the start. |
+| `PUT .../answers/{question_id}` | Body `{"code": "..."}`; saves (overwrites) exactly as typed. Returns `{saved_at, seconds_left}`. At most 100 000 characters. |
+| `POST .../submit` | `{state: "submitted"}`; `submitted_automatically` false. |
+| `POST .../run` | Body `{"question_id", "code"}`: runs the editor's current code once in the sandbox (Python and JavaScript only). See "Code runner". |
+
+An in-progress question is exactly `{id, number, kind, language, text, starter_code, code, can_run}`; `code` is the
+latest saved code (the starter code until the first save) and `can_run` is `true` only when the sandbox can run that
+language right now AND the question is runnable (see "Code runner"). `first_name` is the first
+word of the candidate's name (null when there is no name); the last name and e-mail are never sent.
+
+**Time.** The server clock is the only clock. A session is past its deadline at `started_at + time_limit`; a save is still
+accepted for **10 more seconds** (the constant `assessments.GRACE_SECONDS`). Any student or recruiter request that finds an
+in-progress assessment at or past `deadline + grace` submits it automatically with `submitted_automatically: true` and
+`submitted_at` = the deadline; the same check runs once for every in-progress assessment when the server starts. No
+background thread. After an automatic submit a save answers `409 time_is_up`.
+
+### Error codes (a closed set; `{"error": {"code", "message", "retryable": false}}`)
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `too_few_questions`, `too_many_questions`, `unknown_question`, `duplicate_question`, `bad_time_limit` | the create request, as named |
+| 400 | `bad_question_text` | an edited text that is not a string of 1 to 5000 characters |
+| 400 | `bad_request` | a body that is not the expected JSON (create, save or run; run needs a string `question_id` and a string `code`) |
+| 404 | `analysis_not_found`, `assessment_not_found` | unknown id |
+| 409 | `analysis_not_ready` | the analysis has no finished questions |
+| 409 | `assessment_exists` | an assessment already exists for this analysis (`error.assessment_id`) |
+| 404 | `link_invalid` | an unknown OR malformed token (the same answer) |
+| 410 | `link_expired` | past `expires_at` and not started |
+| 409 | `already_submitted` | any student route except a plain `GET`, after a submit |
+| 409 | `not_started` | save, submit or run before start |
+| 409 | `time_is_up` | a save after the grace, or after an automatic submit; a run from the deadline on |
+| 413 | `answer_too_large` | more than 100 000 characters |
+| 404 | `question_not_found` | a question id that is not in this assessment |
+
+### What is stored, privacy and retention
+
+- **Tables** (same SQLite file): `assessments` (id, analysis id, the student token, created, expires, time limit,
+  candidate name, job title, the student-facing question snapshot as JSON, started, submitted, automatic flag, last
+  activity) and `assessment_answers` (assessment id, question id, the code exactly as typed, saved time).
+- The student token is returned only by the create response and `GET /api/assessments/{id}` (`student_path`). It is never
+  written to a log. Logs carry assessment ids, counts and states only: never a token, a name, a question or answer code.
+  Answer code is never returned by any recruiter route in this step.
+- **Retention.** Assessments and answers follow `SAVED_RESULTS_DAYS` (default 14), counted from the last activity, applied
+  at server start. An assessment that is `in_progress` is never deleted. **Decision for the owner:** with the default, a
+  submitted assessment disappears 14 days after its last activity. The later step that shows results to the recruiter will
+  need a longer retention (or a separate setting); this step does not change it.
+- **New setting:** `ASSESSMENT_LINK_DAYS` (default 7, 1 to 30; same loader rules as the other numbers: a bad value uses
+  the default with one log line that never shows the value). It is how long a link can be used to START an assessment.
+- CORS now also allows `PUT` (the autosave).
+
+## Code runner
+
+The student's Run button runs Python, plain JavaScript, C, C++ and Java in a short-lived Docker container. It is plain Docker (not
+Judge0, which needs cgroup v1). React, TypeScript, SQL and every other language stay "reviewed from your code" (SQL is not part of the runner). A run
+result is only shown to the student: it is **not stored** and **not graded** (grading is a later step).
+
+### What was found (Step 0, by reading the code before the change)
+
+- The route `POST /api/student/{token}/run` was `AssessmentManager.run` in `api/assessments.py`: it checked the token and
+  the state rules and answered `{"status": "unavailable"}`; nothing ran. It is wired in `api/app.py` (`student_run`).
+- `can_run` was built in `AssessmentManager._running` and was always `false`.
+- `GET /api/health` is in `api/app.py`; numbers come from `api/settings.py` (a lazy loader, `load_dotenv()` only at the
+  first read, a bad value is the default plus one log line that never shows the value).
+- Everything that talks to the outside world is injected through `pipeline.Dependencies`; the runner is one more field
+  (`runner`, `None` = no runner, the Run button stays off).
+
+### `POST /api/student/{token}/run`
+
+Body `{"question_id": "...", "code": "..."}` (the current editor text, at most 100 000 characters). State rules as for a
+save: `404 link_invalid`, `410 link_expired`, `409 already_submitted`, `409 not_started`, `409 time_is_up` (from the
+deadline on: a save is still welcome during the 10-second grace, a run is not; automatic submit is unchanged),
+`404 question_not_found`, `400 bad_request`, `413 answer_too_large`. Then, always `200`:
+
+| Answer | When |
+|---|---|
+| `{"status": "not_runnable"}` | the question is not Python or JavaScript, or its starter code fails the check below |
+| `{"status": "unavailable", "reason": "docker_not_running" \| "image_missing" \| "disabled"}` | the sandbox is off or cannot run this language right now |
+| `{"status": "limit"}` | `RUN_MAX_PER_ASSESSMENT` runs were used |
+| `{"status": "wait", "retry_after_seconds": n}` | less than `RUN_MIN_GAP_SECONDS` since this assessment's last run |
+| `{"status": "busy"}` | `SANDBOX_MAX_CONCURRENT` runs are going; the request is not queued, and a busy answer does not count |
+| `{"status": "ok" \| "error" \| "timeout", "stdout", "stderr", "exit_code", "seconds", "truncated", "phase"}` | it ran. `ok` = exit code 0; `error` = non-zero (or stopped for printing too much, or killed for memory: `stderr` says so in a plain line); `timeout` carries "The run took longer than N seconds and was stopped." in `stderr`. `seconds` has one decimal; `exit_code` is null when the run was stopped. `phase` is `"compile"` when a compiled language failed to compile (`status: "error"`, the compiler's messages in `stderr`, `exit_code` null) and `"run"` otherwise. |
+
+The counters (last run time and number of runs per assessment) are **in memory only**: a server restart resets them.
+Nothing else about a run is kept: not the code, not the output. Logs hold the assessment id, the language, the status
+and the seconds, never code or output. The run is done outside the assessment lock and in a worker thread, so autosave
+and every other request are never held up by a run. A run does not save the answer; autosave is unchanged.
+
+### Indented excerpts (Python and JavaScript)
+
+A question's code is often a method or a class body cut out of a class, so every line is indented. Before the runnable check
+AND before running, the common leading indentation is removed (`textwrap.dedent`, table field `dedent`): only the columns
+change, every line keeps its line number, so tracebacks point to the right line. Code whose lines share no common indent is
+left as it is. Names defined elsewhere in the original file (`List` without `from typing import List`, `self`, a helper
+function) are not checked: they give a normal `NameError`, shown as an ordinary error. Known limit: students add their own
+imports and a test call.
+
+### `can_run` and the runnable check (a heuristic that errs toward "not runnable")
+
+`can_run` is true only when the sandbox can run the question's language right now AND the question is runnable. It is
+computed whenever the student payload is built (never stored). Runnable means the language is `python` or `javascript`
+and a text check of the STARTER code passes (`api/runnable.py`):
+
+- **Python:** the code parses with `ast`, and every imported top-level module is in `sys.stdlib_module_names` (a relative
+  import is not runnable).
+- **JavaScript:** only imports and `require("...")` of Node built-ins (also `node:` and sub-paths such as `fs/promises`);
+  no dynamic `import()`; no `require(name)` with a non-literal; none of `document`, `window`, `navigator`,
+  `localStorage`, `sessionStorage` (`fetch` is not listed: it fails naturally with no network); no JSX (a tag after
+  `return (`, `=>` or `(`, or a closing tag `</x`).
+
+- **C and C++:** not runnable when the starter has a local quoted include (`#include "x.h"`); `<...>` includes are fine.
+- **Java:** not runnable when it imports anything outside `java.` and `javax.` (Spring, Android, ...). A `package ...;` line
+  is fine: the in-container script blanks it before compiling. A `main` method is not required in the starter: students add
+  their own `main` and test call.
+- The language tag comes from the question's file: `.c`, `.h` are `c`; `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh` are `cpp`;
+  `.java` is `java`. Stored assessments are not changed.
+
+It is a heuristic and it refuses on doubt (for example a key named `window` in an object, or `</div>` inside a string):
+a question wrongly refused is simply reviewed from the code, while one wrongly allowed shows the student a confusing
+import error. Known limit: a Python function that uses a name defined elsewhere in the original file passes the check
+and fails when run with a normal `NameError`, shown to the student as an ordinary error.
+
+### The runner (`api/runner.py`)
+
+`Runner` is the interface (`run(language, code) -> RunResult`, `availability()`, `cleanup()`); `DockerRunner` implements
+it. It is built to be replaced: a cloud runner, or Judge0, can implement the same three methods. `RunResult` has
+`status` (`ok`, `error`, `timeout`, `busy`, `unavailable`), `stdout`, `stderr`, `exit_code`, `seconds`, `truncated`,
+`phase` (`"run"` now; `"compile"` is for a later step) and `reason`. Tests inject a fake command executor, so the normal
+suite never starts Docker.
+
+### Compiled languages (C, C++, Java)
+
+Compile and run happen in ONE container. The container command is a fixed argument list ending in `sh -c '<script>'`;
+the script is a constant string in `api/runner.py` (`C_SCRIPT`, `CPP_SCRIPT`, `JAVA_SCRIPT`). The student's code is never part
+of it: it arrives on stdin only, the script writes it to a file under `/tmp`, compiles it and runs the result with an empty
+stdin. Quotes, `$(...)`, backticks, `;` and a line `EOF` in the code are plain text (proven with real containers).
+
+- C: `gcc -x c -O0 -o /tmp/prog /tmp/src.c -lm`. C++: `g++ -x c++ -std=c++17 -O0 -o /tmp/prog /tmp/src.cpp`.
+- Java: the file name must match the public class, so the script reads it from the code INSIDE the container with a fixed
+  `sed` expression that can only produce `[A-Za-z0-9_]` (`Main` when there is no public class). A `package` line is blanked
+  (same line numbers). `javac -d /tmp/out`, then `java -Xmx192m -XX:+UseSerialGC -XX:TieredStopAtLevel=1` on the class that
+  holds `public static void main` (the last class declared before it); if that class file does not exist, the file's class,
+  then `Main`. No `main` at all gives Java's own "Main method not found" error.
+- **Compile failure vs run failure.** A failed compile ends the script with the reserved exit code **222**; the runner then
+  answers `phase: "compile"`. A program that itself exits with 222 is changed to 1 by the script before it exits, so a
+  program can never pretend to be a compile failure. A program stopped by a signal (for example a crash) gets one plain
+  stderr line "The program was stopped by signal N." (not for 137, which has the memory line).
+- **Deadline.** `RUN_TIMEOUT_SECONDS` plus `COMPILE_EXTRA_SECONDS` (compiled languages only) is the one deadline for compile
+  and run together; a timeout answers `timeout` with "The run took longer than N seconds and was stopped." (N is the total).
+  Kill, `docker rm -f`, the output cap (compiler output counts), concurrency and the gap and total caps are unchanged.
+- **Resources** (table fields): memory is `max(SANDBOX_MEMORY_MB, minimum)` and at most 1024 MB, minimums C 256, C++ 384,
+  Java 512; process limit C and C++ 128, Java 256 (the JVM and compilers start many threads); `/tmp` is
+  `rw,exec,nosuid,size=64m` (Docker mounts tmpfs `noexec`, and the compiled program lives in `/tmp`); plus
+  `-e TMPDIR=/tmp -e HOME=/tmp`. Python and JavaScript keep exactly their earlier flags (64 processes, `rw,size=16m`).
+- Images: C and C++ share `SANDBOX_IMAGE_GCC` (`gcc:14`), Java uses `SANDBOX_IMAGE_JAVA` (`eclipse-temurin:21-jdk-alpine`).
+  Pull once: `docker pull gcc:14` and `docker pull eclipse-temurin:21-jdk-alpine`. Availability is checked once per image.
+- Known limits: the first run of a compiled language is slower (a hello world takes about 1 s for C, 1 to 1.5 s for C++, 2 s
+  for Java; compile is included); only the one file is sent, so local headers and project dependencies are not available;
+  Java needs a class with a `main` method; programs cannot read input (stdin is empty).
+
+Everything per language is ONE table, `LANGUAGES` in `api/runner.py` (display name, image setting name and default
+image, the fixed in-container command, memory, `min_memory_mb`, `pids`, tmpfs options, extra env, `compiled`, `dedent` and the
+starter-code check). The runner,
+the health `languages` map, `can_run`, the availability check and the start-up clean-up are all driven by it. There are five
+entries (`python`, `javascript`, `c`, `cpp`, `java`); a further language is one more entry.
+
+On the host there is never a shell (never `shell=True`). One Python or JavaScript run is exactly this argument list; a
+compiled run differs only in the memory, `--pids-limit`, `--tmpfs`, the two extra `-e` values and the command (above):
+
+```
+docker run --rm -i --name sv-run-<16 random hex> --pull never --network none --memory <M>m --memory-swap <M>m
+  --cpus <C> --pids-limit 64 --read-only --tmpfs /tmp:rw,size=16m --cap-drop ALL --security-opt no-new-privileges
+  --user 65534:65534 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 --ulimit nofile=64:64 <image> <python|node> -
+```
+
+No volumes, no ports, no host environment. The student's code goes on **stdin only** (never on the command line, never in
+a host file, never mounted). `--pull never` is an addition to the specified list: it guarantees a missing image is never
+pulled in the middle of a student's run (the availability check normally prevents the run first).
+
+- **Time:** `RUN_TIMEOUT_SECONDS`. On timeout the runner runs `docker kill <name>` (killing the docker command alone does
+  not stop the container on Windows), stops the process, then `docker rm -f <name>` as a safety net.
+- **Output:** each stream is read in 4 KB chunks and decoded as UTF-8 with replacement; at `RUN_MAX_OUTPUT_CHARS` per
+  stream reading stops, the container is killed and `truncated` is true. Output is never held unbounded.
+- **Concurrency:** a semaphore of `SANDBOX_MAX_CONCURRENT`; none free means `busy` at once.
+- **Availability** (cached 30 seconds): `docker version`, then `docker image inspect <image>` per language. Docker not
+  reachable: `reason: "docker_not_running"`; an image missing: `"image_missing"` for that language. Nothing is pulled
+  for the student. Pull once: `docker pull python:3.12-alpine` and `docker pull node:22-alpine`.
+- **Start-up clean-up:** if Docker is available, containers named `sv-run-*` (`docker ps -aq --filter name=sv-run-`) are
+  removed with `docker rm -f`; a failure is one plain log line and never stops the app.
+- **Health:** `sandbox: {enabled, available, languages: {<language>: bool}, reason}`. `reason` is `null`, `"disabled"`,
+  `"docker_not_running"` or `"image_missing"` (some image missing).
+
+### New settings (environment or `.env`; a bad value is the default with one plain log line that never shows it)
+
+| Setting | Default | Allowed |
+|---|---|---|
+| `SANDBOX_ENABLED` | `true` | `true` / `false` |
+| `SANDBOX_MEMORY_MB` | 128 | 64 to 512 |
+| `SANDBOX_CPUS` | 0.5 | 0.25 to 2 |
+| `RUN_TIMEOUT_SECONDS` | 10 | 2 to 30 |
+| `RUN_MAX_OUTPUT_CHARS` | 20000 | 1000 to 100000 (per stream) |
+| `SANDBOX_MAX_CONCURRENT` | 2 | 1 to 8 |
+| `RUN_MIN_GAP_SECONDS` | 2 | 0 to 30 (per assessment) |
+| `RUN_MAX_PER_ASSESSMENT` | 60 | 5 to 500 |
+| `SANDBOX_IMAGE_PYTHON` | `python:3.12-alpine` | `[a-z0-9._/:-]+`, else the default |
+| `SANDBOX_IMAGE_NODE` | `node:22-alpine` | `[a-z0-9._/:-]+`, else the default |
+| `SANDBOX_IMAGE_GCC` | `gcc:14` | `[a-z0-9._/:-]+`, else the default (C and C++) |
+| `SANDBOX_IMAGE_JAVA` | `eclipse-temurin:21-jdk-alpine` | `[a-z0-9._/:-]+`, else the default |
+| `COMPILE_EXTRA_SECONDS` | 10 | 0 to 30 (added to the time limit of compiled languages only) |
+
+### Security note
+
+The API process must be allowed to start Docker containers, which is a powerful permission on the host. The runner
+therefore only ever executes a fixed argument list (never a shell), passes the student's code on stdin only, mounts
+nothing, gives the container no network, and limits memory, CPU, processes, open files, time and output. This is
+suitable for a supervised demo on one machine. **Before any public deployment the runner should move to a separate
+machine or a managed sandbox behind the same `Runner` interface.**
+
+### Real-Docker walkthrough (opt-in, local only)
+
+`SKILLVERIFY_DOCKER_TESTS=1 python -m pytest tests/test_api_docker_real.py -s` runs the real `DockerRunner` against real
+containers (for Python, Node, C, C++ and Java: hello world, runtime error or crash, compile error, an endless loop, endless
+output, a network attempt, a write outside `/tmp`, a memory bomb, a process or thread bomb, hostile text in the code, an
+indented Python excerpt, Java class-name cases) and prints a result table with first and second hello-world times. It is skipped by default, pulls nothing and calls no
+network service.

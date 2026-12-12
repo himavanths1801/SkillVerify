@@ -36,6 +36,12 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS reading_cache (key TEXT PRIMARY KEY, stored REAL NOT NULL, model TEXT NOT NULL,"
     " answer TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS reading_cache_stored ON reading_cache (stored)",
+    "CREATE TABLE IF NOT EXISTS assessments (id TEXT PRIMARY KEY, analysis_id TEXT NOT NULL UNIQUE,"
+    " token TEXT NOT NULL UNIQUE, created REAL NOT NULL, expires REAL NOT NULL, time_limit INTEGER NOT NULL,"
+    " candidate_name TEXT, job_title TEXT, questions TEXT NOT NULL, started REAL, submitted REAL,"
+    " auto INTEGER NOT NULL DEFAULT 0, last_activity REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS assessment_answers (assessment_id TEXT NOT NULL, question_id TEXT NOT NULL,"
+    " code TEXT NOT NULL, saved REAL NOT NULL, PRIMARY KEY (assessment_id, question_id))",
 )
 
 
@@ -235,6 +241,66 @@ class Store:
 
     def count_readings(self) -> int:
         return int(self._run(lambda conn: conn.execute("SELECT COUNT(*) FROM reading_cache").fetchone()[0], 0))
+
+    # -- assessments (the student-facing snapshot, the student token, the timer, the student's code) ----------
+    _ASSESSMENT_COLUMNS = ("id, analysis_id, token, created, expires, time_limit, candidate_name, job_title, questions,"
+                           " started, submitted, auto, last_activity")
+
+    def save_assessment(self, record: dict) -> bool:
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute(
+                f"INSERT OR REPLACE INTO assessments ({self._ASSESSMENT_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (record["id"], record["analysis_id"], record["token"], record["created"], record["expires"],
+                 record["time_limit"], record["candidate_name"], record["job_title"], json.dumps(record["questions"]),
+                 record["started"], record["submitted"], int(bool(record["auto"])), record["last_activity"]))
+            return True
+        return bool(self._run(work, False))
+
+    def load_assessment(self, by: str, value: str) -> Optional[dict]:
+        """One assessment found by ``id``, ``token`` or ``analysis`` (the analysis id), or None."""
+        column = {"id": "id", "token": "token", "analysis": "analysis_id"}[by]
+
+        def work(conn: sqlite3.Connection) -> Optional[dict]:
+            row = conn.execute(f"SELECT {self._ASSESSMENT_COLUMNS} FROM assessments WHERE {column} = ?",
+                               (value,)).fetchone()
+            if row is None:
+                return None
+            keys = ("id", "analysis_id", "token", "created", "expires", "time_limit", "candidate_name", "job_title",
+                    "questions", "started", "submitted", "auto", "last_activity")
+            record = dict(zip(keys, row))
+            record["questions"] = json.loads(record["questions"])
+            return record
+        return self._run(work)
+
+    def save_answer(self, assessment_id: str, question_id: str, code: str, saved: float) -> bool:
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute("INSERT OR REPLACE INTO assessment_answers (assessment_id, question_id, code, saved)"
+                         " VALUES (?, ?, ?, ?)", (assessment_id, question_id, code, saved))
+            conn.execute("UPDATE assessments SET last_activity = ? WHERE id = ?", (saved, assessment_id))
+            return True
+        return bool(self._run(work, False))
+
+    def load_answers(self, assessment_id: str) -> dict:
+        def work(conn: sqlite3.Connection) -> dict:
+            rows = conn.execute("SELECT question_id, code, saved FROM assessment_answers WHERE assessment_id = ?",
+                                (assessment_id,)).fetchall()
+            return {row[0]: {"code": row[1], "saved": row[2]} for row in rows}
+        return self._run(work, {})
+
+    def in_progress_ids(self) -> list[str]:
+        return self._run(lambda conn: [row[0] for row in conn.execute(
+            "SELECT id FROM assessments WHERE started IS NOT NULL AND submitted IS NULL")], [])
+
+    def purge_assessments(self, days: int) -> int:
+        """Delete assessments with no activity for ``days`` days, with their answers. One in progress is never deleted."""
+        cutoff = self._clock() - days * SECONDS_PER_DAY
+
+        def work(conn: sqlite3.Connection) -> int:
+            where = "last_activity < ? AND NOT (started IS NOT NULL AND submitted IS NULL)"
+            conn.execute(f"DELETE FROM assessment_answers WHERE assessment_id IN (SELECT id FROM assessments WHERE {where})",
+                         (cutoff,))
+            return conn.execute(f"DELETE FROM assessments WHERE {where}", (cutoff,)).rowcount
+        return int(self._run(work, 0))
 
     # -- retention ------------------------------------------------------------------------------------------
     def purge(self, days: int) -> tuple[int, int]:
