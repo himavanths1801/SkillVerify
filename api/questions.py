@@ -19,13 +19,29 @@ from skillverify_questions import config, github_files, select, service
 from skillverify_questions.groq_provider import GroqKeyRejected, GroqRateLimited, GroqTooLarge
 from skillverify_questions.signals import Signals
 
-from api import errors, pacing, pipeline, settings
+from api import errors, pacing, pipeline, sampledb, settings
 from api.jobs import DONE, FAILED, QUEUED, RUNNING, JobManager
 from api.retry import RetryingProvider, is_temporary
 
 log = logging.getLogger("skillverify.api")
 
 IDLE = "idle"
+SAMPLE_RESERVE_SECONDS = 20  # sample databases are only started while at least this much of the run's time is left
+
+
+def _public_question(question: Any) -> Any:
+    """A question as a recruiter sees it: its sample database has the derived tables only, never the setup SQL."""
+    if isinstance(question, dict) and "sample_database" in question:
+        shown = {key: value for key, value in question.items() if key != "sample_database"}
+        public = sampledb.public(question["sample_database"])
+        return {**shown, "sample_database": public} if public is not None else shown
+    return question
+
+
+def _public_result(result: Any) -> Any:
+    if isinstance(result, dict) and any(isinstance(q, dict) and "sample_database" in q for q in result.get("questions", [])):
+        return {**result, "questions": [_public_question(q) for q in result["questions"]]}
+    return result
 
 
 class QuestionError(Exception):
@@ -312,6 +328,7 @@ class QuestionManager:
                 return {"id": analysis_id, "state": IDLE, "stage": None, "result": None, "error": None,
                         "meta": _meta()}
             result = service.with_replacements(job.result, job.replaced) if job.result is not None else None
+            result = _public_result(result)
             return {"id": analysis_id, "state": job.state, "stage": job.stage, "result": result,
                     "error": job.error, "meta": copy.deepcopy(job.meta)}
 
@@ -481,6 +498,7 @@ class QuestionManager:
             provider.attach(job.partial)  # counts and handovers go into the state a retry would continue from
             result, state = service.write_all(job.prepared, provider, self._set_stage(analysis_id, attempt),
                                               state=job.partial)
+            self._add_samples(provider, state.questions, deadline)  # SQL questions get their sample data (never fatal)
         except LLMCallError as exc:
             failure = pipeline._llm_failure(str(exc))
             if failure.error["code"] == errors.AI_RATE_LIMITED:  # the handover already rested the model that said so
@@ -488,6 +506,32 @@ class QuestionManager:
             raise failure from None
         chain.mark_success(provider.model)  # type: ignore[arg-type]
         return result, self._final_meta(provider, state)
+
+    def _add_samples(self, provider: Any, questions: list, deadline: float) -> int:
+        """Give every accepted SQL question without one a sample database (api/sampledb.py), through the run's own model
+        chain. Never fatal and never drops a question: when the model cannot be reached (both providers rate limited,
+        no key, out of time) the step stops and the rest stay without one, which only means "not runnable". Returns how
+        many were added. Logs carry the question id and a yes/no only."""
+        added = 0
+        for question in questions:
+            if not isinstance(question, dict) or question.get("language") != "sql" or question.get("sample_database"):
+                continue
+            if pacing.now() > deadline - SAMPLE_RESERVE_SECONDS:
+                log.info("sample databases stopped: out of time")
+                break
+            try:
+                built = sampledb.create(provider, question)
+            except (LLMCallError, errors.PipelineError):
+                log.info("sample databases stopped: no model was ready")
+                break
+            except Exception:  # noqa: BLE001 - a problem here must never fail the questions; nothing is logged but the type
+                log.warning("sample database question=%s failed unexpectedly", question.get("id"))
+                continue
+            if built is not None:
+                question["sample_database"] = built
+                added += 1
+            log.info("sample database question=%s made=%s", question.get("id"), built is not None)
+        return added
 
     def _load_prepared(self, analysis_id: str, set_stage: Callable[[str], None]) -> service.Prepared:
         analysis = self._analyses.snapshot(analysis_id)
@@ -537,6 +581,7 @@ class QuestionManager:
                 error["dropped"] = dropped
             raise QuestionError(409, error)
         question, skipped = outcome
+        self._add_samples(provider, [question], pacing.now() + settings.questions_timeout_seconds())
         with self._lock:
             job.replaced += 1  # the result the screen shows now counts this question
             job.replacements.append({"after": after, "question": copy.deepcopy(question)})
@@ -544,7 +589,7 @@ class QuestionManager:
             meta = copy.deepcopy(job.meta)
         if self._store is not None:  # the saved run learns about the replacement (which file it used, who wrote it)
             self._store.add_replacement(analysis_id, {"after": after, "question": question}, meta)
-        return {"question": question, "skipped_skills": [dict(s) for s in skipped], "dropped": dropped}
+        return {"question": _public_question(question), "skipped_skills": [dict(s) for s in skipped], "dropped": dropped}
 
     def _llm_error(self, exc: LLMCallError) -> dict:
         failure = pipeline._llm_failure(str(exc))

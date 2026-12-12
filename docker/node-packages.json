@@ -1,0 +1,16 @@
+{
+  "name": "skillverify-sandbox-node",
+  "private": true,
+  "description": "Packages preinstalled in the skillverify/node image. api/runnable.py NODE_PACKAGES must list exactly these.",
+  "dependencies": {
+    "lodash": "4.18.1",
+    "express": "5.3.0",
+    "axios": "1.22.0",
+    "uuid": "14.0.3",
+    "dayjs": "1.11.23",
+    "moment": "2.31.0",
+    "validator": "13.15.35",
+    "cors": "2.8.6",
+    "jsdom": "31.2.0"
+  }
+}

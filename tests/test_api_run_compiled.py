@@ -31,8 +31,8 @@ def envs(args):
 
 
 EXPECTED = {  # language: (image, memory, pids, script)
-    "c": ("gcc:14", "256m", "128", runner.C_SCRIPT),
-    "cpp": ("gcc:14", "384m", "128", runner.CPP_SCRIPT),
+    "c": ("skillverify/gcc:1", "256m", "128", runner.C_SCRIPT),
+    "cpp": ("skillverify/gcc:1", "512m", "128", runner.CPP_SCRIPT),
     "java": ("eclipse-temurin:21-jdk-alpine", "512m", "256", runner.JAVA_SCRIPT),
 }
 
@@ -98,7 +98,7 @@ def test_memory_is_the_larger_of_the_setting_and_the_table_minimum_never_above_1
     docker, executor = make()
     for language in ("python", "c", "cpp", "java"):
         docker.run(language, "x")
-    assert [after(a, "--memory") for a in executor.started] == ["64m", "256m", "384m", "512m"]
+    assert [after(a, "--memory") for a in executor.started] == ["256m", "256m", "512m", "512m"]
     monkeypatch.setitem(LANGUAGES, "java", {**LANGUAGES["java"], "min_memory_mb": 4000})
     docker, executor = make()
     docker.run("java", "x")
@@ -196,7 +196,6 @@ def test_the_language_tag_follows_the_extension(path, tag):
 @pytest.mark.parametrize("code,expected", [
     ("#include <stdio.h>\nint f(int a) { return a; }\n", True), ("", True), ("int x;", True),
     ('#include "util.h"\nint f();', False), ('  #  include  "x.h"\n', False), ("// #include \"x.h\"\nint a;", True),
-    ("#include <vector>\nstd::vector<int> v;", True),
 ])
 def test_c_and_cpp_are_not_runnable_with_a_local_include(code, expected):
     assert c_runnable(code) is expected and runner.runnable("c", code) is expected and runner.runnable("cpp", code) is expected
@@ -222,7 +221,7 @@ STARTERS = [("a.c", "int add(int a, int b) { return a + b; }"), ("a.cpp", "int a
 
 
 def test_can_run_follows_the_availability_of_each_image(make_env, clock, folder, monkeypatch):
-    answers = {"docker image inspect --format {{.Id}} gcc:14": (1, ""), **GOOD_DOCKER}  # the specific answer first
+    answers = {"docker image inspect --format {{.Id}} skillverify/gcc:1": (1, ""), **GOOD_DOCKER}  # the specific answer first
     rig = custom(make_env, clock, folder, monkeypatch, STARTERS, DockerRunner(FakeExecutor(answers=answers)))
     assert can_run(rig) == [False, False, True, False, False]  # no gcc image: c and cpp off; java on; refusals stay off
     assert [q["language"] for q in rig.student("GET").json()["questions"]] == ["c", "cpp", "java", "c", "java"]

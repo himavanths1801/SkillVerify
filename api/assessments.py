@@ -10,6 +10,8 @@ automatically (``submitted_at`` = the deadline) by whichever request finds it, a
 Everything is kept in memory and written through to the saved-results store when it is on, so the whole flow also works
 without storage. Logs carry assessment ids, counts and states only: never a token, a name, a question or answer code.
 """
+import copy
+import json
 import logging
 import math
 import re
@@ -20,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from api import runner as code_runner, settings
+from api import runner as code_runner, sampledb, settings
 
 log = logging.getLogger("skillverify.api")
 
@@ -32,6 +34,7 @@ MIN_QUESTIONS, MAX_QUESTIONS = 3, 5
 MINUTES_PER_QUESTION = 15
 TIME_LIMIT_RANGE = (5, 300)
 MAX_TEXT_CHARS = 5000              # an edited question text
+NO_SQL = "There is no SQL to run."
 SECONDS_PER_DAY = 24 * 60 * 60
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{20,64}")
 
@@ -212,7 +215,9 @@ class AssessmentManager:
             limit = MINUTES_PER_QUESTION * len(chosen) if limit is None else limit
             now = _clock()
             snapshot = [{"id": q["id"], "number": number, "kind": q["kind"], "language": language_of(q),
-                         "text": text if text is not None else q["question"], "starter_code": q.get("starter_code") or ""}
+                         "text": text if text is not None else q["question"], "starter_code": q.get("starter_code") or "",
+                         **({"sample_database": copy.deepcopy(q["sample_database"])}  # copied: the issued link keeps working
+                            if sampledb.usable(q.get("sample_database")) else {})}
                         for number, (q, text) in enumerate(chosen, start=1)]
             item = Assessment("as_" + secrets.token_hex(6), analysis_id, secrets.token_urlsafe(32), now,
                               now + settings.assessment_link_days() * SECONDS_PER_DAY, limit,
@@ -292,12 +297,22 @@ class AssessmentManager:
         return {"state": item.status, "first_name": first, "job_title": item.job_title,
                 "question_count": len(item.questions), "time_limit_minutes": item.time_limit_minutes}
 
+    @staticmethod
+    def _runnable(question: dict) -> bool:
+        """Can this question be run as it stands? A SQL question needs its sample database; the others a starter that
+        the language's heuristic accepts (no Python rule is applied to SQL)."""
+        if question["language"] == "sql":
+            return sampledb.usable(question.get("sample_database"))
+        return code_runner.runnable(question["language"], question["starter_code"])
+
     def _running(self, item: Assessment) -> dict:
         ready = self._runner.availability().languages
         questions = [{"id": q["id"], "number": q["number"], "kind": q["kind"], "language": q["language"],
                       "text": q["text"], "starter_code": q["starter_code"],
                       "code": item.answers.get(q["id"], {}).get("code", q["starter_code"]),
-                      "can_run": bool(ready.get(q["language"])) and code_runner.runnable(q["language"], q["starter_code"])}
+                      "can_run": bool(ready.get(q["language"])) and self._runnable(q),
+                      # the tables only: the setup SQL never leaves the server
+                      **({"sample_tables": q["sample_database"]["tables"]} if sampledb.usable(q.get("sample_database")) else {})}
                      for q in item.questions]
         return {**self._head(item), "state": "in_progress", "seconds_left": item.seconds_left(_clock()),
                 "questions": questions}
@@ -371,8 +386,11 @@ class AssessmentManager:
             if question is None:
                 raise AssessmentError(404, "question_not_found")
             language = question["language"]
-            if not code_runner.runnable(language, question["starter_code"]):
+            if not self._runnable(question):
                 return {"status": "not_runnable"}
+            if language == "sql" and not sampledb.has_sql(code):  # nothing to run: no container, no run counted
+                return {"status": "error", "stdout": "", "stderr": NO_SQL, "exit_code": None, "seconds": 0.0,
+                        "truncated": False, "phase": "run", "result_table": None}
             ready = self._runner.availability()
             if not ready.languages.get(language):
                 return {"status": "unavailable", "reason": ready.reason_for(language)}
@@ -384,6 +402,8 @@ class AssessmentManager:
                 return {"status": "wait", "retry_after_seconds": max(1, math.ceil(config["min_gap_seconds"] - (now - last)))}
             before = self._runs.get(item.id)
             self._runs[item.id] = (now, count + 1)
+        if language == "sql":  # the setup comes from the stored question, never from the browser
+            code = json.dumps({"setup": question["sample_database"]["setup_sql"], "query": code})
         result = self._runner.run(language, code)
         if result.status in ("busy", "unavailable"):  # it never ran: it does not count
             with self._lock:
@@ -395,6 +415,9 @@ class AssessmentManager:
                 return {"status": "busy"}
             return {"status": "unavailable", "reason": result.reason}
         log.info("assessment %s ran %s status=%s seconds=%.1f", item.id, language, result.status, result.seconds)
-        return {"status": result.status, "stdout": result.stdout, "stderr": result.stderr,
-                "exit_code": result.exit_code, "seconds": round(result.seconds, 1), "truncated": result.truncated,
-                "phase": result.phase}
+        answer = {"status": result.status, "stdout": result.stdout, "stderr": result.stderr,
+                  "exit_code": result.exit_code, "seconds": round(result.seconds, 1), "truncated": result.truncated,
+                  "phase": result.phase}
+        if language == "sql":
+            answer["result_table"] = result.result_table
+        return answer

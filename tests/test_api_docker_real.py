@@ -1,10 +1,11 @@
 """Opt-in walkthrough with the REAL DockerRunner and real containers. Skipped unless SKILLVERIFY_DOCKER_TESTS=1.
 
-Needs Docker running and both images already pulled (docker pull python:3.12-alpine, docker pull node:22-alpine). Nothing
+Needs Docker running and the sandbox images already built (docker/build-images.bat). Nothing
 is pulled and no network service is called: the programs below that try the network are meant to fail, because the
 container has no network at all. Run:   SKILLVERIFY_DOCKER_TESTS=1 python -m pytest tests/test_api_docker_real.py -s
 """
 import os
+import re
 import subprocess
 
 import pytest
@@ -114,7 +115,8 @@ def test_a_process_bomb_is_stopped_by_the_process_limit(docker):
             "except OSError as e:\n    print('limited at', len(procs))\n"
             "for p in procs:\n    p.kill()\n")
     result = docker.run("python", code)
-    count = int(result.stdout.split("limited at")[1]) if "limited at" in result.stdout else -1
+    found = re.search(r"limited at (\d+)", result.stdout)  # the JVM may print warning lines around it
+    count = int(found.group(1)) if found else -1
     record("Process bomb (pids limit 64)", "OSError before 64 processes", f"{result.status}, {result.stdout.strip()!r}",
            result.status == "ok" and 0 < count <= 64 and not leftovers())
 
@@ -269,7 +271,8 @@ def test_compiled_memory_bomb_is_stopped_and_the_next_run_is_fine(docker, langua
 @pytest.mark.parametrize("language", LANGS)
 def test_compiled_process_bomb_is_stopped_by_the_pids_limit(docker, language):
     result = go(docker, "procs", language)
-    count = int(result.stdout.split("limited at")[1]) if "limited at" in result.stdout else -1
+    found = re.search(r"limited at (\d+)", result.stdout)  # the JVM may print warning lines around it
+    count = int(found.group(1)) if found else -1
     limit = 256 if language == "java" else 128
     record(f"{language}: process/thread bomb", f"stopped before {limit}", f"{result.status}, {result.stdout.strip()!r}",
            result.status == "ok" and 0 < count < limit and not leftovers())
@@ -304,6 +307,283 @@ def test_java_class_name_handling(docker):
            all(seen[k].status == "ok" and seen[k].stdout.strip() == want for k, (_, want) in cases.items()))
     nomain = docker.run("java", "public class Lib { }\n")
     assert nomain.status == "error" and nomain.phase == "run"  # no main: an ordinary error, shown as such
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# SQL: the sample database and the student's query, in the same container
+# --------------------------------------------------------------------------------------------------------------------
+SQL_SETUP = ("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, city TEXT);"
+             "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total REAL);"
+             "INSERT INTO customers VALUES (1,'Asha','Pune'),(2,'Ben',NULL),(3,'Chen','Lima');"
+             "INSERT INTO orders VALUES (1,1,25.5),(2,1,10),(3,2,99.99),(4,3,5),(5,3,7.25);")
+
+
+def sql(docker, query, setup=SQL_SETUP):
+    import json
+    return docker.run("sql", json.dumps({"setup": setup, "query": query}))
+
+
+def test_sql_select_join_and_aggregate(docker):
+    plain = sql(docker, "SELECT id, name, city FROM customers ORDER BY id")
+    joined = sql(docker, "SELECT c.name, o.total FROM customers c JOIN orders o ON o.customer_id = c.id ORDER BY o.id")
+    summed = sql(docker, "SELECT c.name, COUNT(*) AS n, ROUND(SUM(o.total), 2) AS t FROM customers c "
+                         "JOIN orders o ON o.customer_id = c.id GROUP BY c.name ORDER BY c.name")
+    record("SQL select, join, aggregate", "rows as a table, NULL kept",
+           f"{plain.status}/{len(plain.result_table['rows'])} rows, {joined.result_table['rows'][:2]}, "
+           f"{summed.result_table['rows']}, {plain.seconds:.1f}s",
+           plain.result_table["rows"][1] == [2, "Ben", None] and joined.result_table["rows"][0] == ["Asha", 25.5]
+           and summed.result_table["rows"] == [["Asha", 2, 35.5], ["Ben", 1, 99.99], ["Chen", 2, 12.25]]
+           and plain.result_table["columns"] == ["id", "name", "city"] and not leftovers())
+
+
+def test_sql_syntax_error_empty_result_and_insert_then_select(docker):
+    broken = sql(docker, "SELEC name FROM customers")
+    empty = sql(docker, "SELECT * FROM customers WHERE id = 99")
+    both = sql(docker, "INSERT INTO customers VALUES (4,'Dev','Oslo'); SELECT COUNT(*) AS n FROM customers;")
+    only = sql(docker, "DELETE FROM orders WHERE total < 8")
+    record("SQL error, empty result, insert then select", "exit 1 + message; 0 rows; 4; OK. 2 rows changed.",
+           f"{broken.status}/{broken.exit_code} {broken.stderr.strip()!r}, {empty.result_table['rows']}, "
+           f"{both.result_table['rows']}, {only.stdout!r}",
+           broken.status == "error" and broken.exit_code == 1 and "syntax error" in broken.stderr
+           and broken.result_table is None and empty.status == "ok" and empty.result_table["rows"] == []
+           and empty.result_table["columns"] == ["id", "name", "city"] and both.result_table["rows"] == [[4]]
+           and only.stdout == "OK. 2 rows changed." and only.result_table is None)
+
+
+def test_sql_500_rows_are_cut_to_200_with_the_total_kept(docker):
+    result = sql(docker, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500) SELECT x FROM c")
+    table = result.result_table
+    record("SQL 500 rows", "200 rows shown, rows_total 500, truncated",
+           f"{result.status}, shown={len(table['rows'])}, total={table['rows_total']}, truncated={table['truncated']}",
+           len(table["rows"]) == 200 and table["rows_total"] == 500 and table["truncated"] is True)
+
+
+def test_sql_infinite_recursive_query_times_out_and_leaves_no_container(docker, monkeypatch):
+    sandbox_env(monkeypatch, RUN_TIMEOUT_SECONDS="3")
+    result = sql(docker, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c")
+    record("SQL infinite recursive CTE", "timeout after 3 s, no container left",
+           f"{result.status} {result.seconds:.1f}s, left={leftovers()}",
+           result.status == "timeout" and 3 <= result.seconds < 9 and not leftovers())
+
+
+def test_sql_files_and_extensions_are_denied_and_nothing_survives_a_run(docker):
+    attach = sql(docker, "ATTACH DATABASE '/tmp/x.db' AS x")
+    extension = sql(docker, "SELECT load_extension('/lib/x.so')")
+    pragma = sql(docker, "PRAGMA writable_schema = 1")
+    vacuum = sql(docker, "VACUUM INTO '/tmp/y.db'")
+    drop = sql(docker, "DROP TABLE orders; SELECT 1 AS ok")
+    again = sql(docker, "SELECT COUNT(*) FROM orders")
+    command = docker.command("sql", "sv-run-0123456789abcdef")
+    record("SQL ATTACH / load_extension / PRAGMA / VACUUM denied", "all errors; a fresh database every run; no network",
+           f"{attach.stderr.strip()!r}, {extension.stderr.strip()!r}, {pragma.status}, {vacuum.status}, again={again.result_table['rows']}",
+           all(r.status == "error" and r.exit_code == 1 for r in (attach, extension, pragma, vacuum))
+           and "not authorized" in attach.stderr and "load_extension" in extension.stderr
+           and drop.status == "ok" and again.result_table["rows"] == [[5]]
+           and command[command.index("--network") + 1] == "none" and not leftovers())
+
+
+def test_sql_the_text_of_the_query_is_data_not_commands(docker):
+    hostile = "SELECT '$(touch /tmp/x) `id` \"q\" ; EOF' AS s /* ' $(id) \nEOF\n */"
+    result = sql(docker, hostile)
+    record("SQL hostile text", "plain text back",
+           f"{result.status}, {result.result_table['rows'] if result.result_table else result.stderr!r}",
+           result.status == "ok" and result.result_table["rows"] == [["$(touch /tmp/x) `id` \"q\" ; EOF"]])
+
+
+# -- sandbox images with packages (skillverify/python:1, skillverify/node:1, skillverify/gcc:1) ------------------------
+PY_IMPORTS = ["requests", "yaml", "flask", "flask_cors", "flask_socketio", "socketio", "fastapi", "pydantic", "httpx",
+              "sqlalchemy", "pymongo", "mongomock", "numpy", "pandas", "sklearn", "scipy", "matplotlib", "pytest", "bs4",
+              "dateutil", "jinja2", "click", "tqdm"]
+
+
+def test_python_every_listed_package_imports_and_prints_a_version(docker):
+    code = ("import importlib, warnings\nwarnings.simplefilter('ignore')\n" + f"for name in {PY_IMPORTS!r}:\n"
+            "    module = importlib.import_module(name)\n    print(name, getattr(module, '__version__', 'ok'))\n")
+    result = docker.run("python", code)
+    seen = [line.split()[0] for line in result.stdout.splitlines()]
+    record("Python: import all 23 packages", "all imported, versions printed",
+           f"{result.status}, {len(seen)} lines, {result.seconds:.1f}s, {result.stderr.strip()[-80:]!r}",
+           result.status == "ok" and seen == PY_IMPORTS and not leftovers())
+
+
+def test_python_numpy_pandas_sklearn_fit_and_predict(docker):
+    code = ("import numpy as np, pandas as pd\nfrom sklearn.linear_model import LinearRegression\n"
+            "df = pd.DataFrame({'x': [1, 2, 3, 4], 'y': [2, 4, 6, 8]})\n"
+            "model = LinearRegression().fit(df[['x']], df['y'])\nprint(round(float(model.predict(np.array([[5]]))[0]), 3))\n"
+            "print(df.describe().loc['mean', 'x'])\n")
+    result = docker.run("python", code)
+    record("Python: numpy + pandas + sklearn", "10.0 and 2.5", f"{result.status}, {result.stdout.split()}, {result.seconds:.1f}s",
+           result.status == "ok" and result.stdout.split() == ["10.0", "2.5"])
+
+
+def test_python_matplotlib_saves_in_tmp_only(docker):
+    good = docker.run("python", "import matplotlib.pyplot as plt\nplt.plot([1, 2])\nplt.savefig('/tmp/x.png')\n"
+                                "import os\nprint(os.path.getsize('/tmp/x.png') > 100)")
+    bad = docker.run("python", "import matplotlib.pyplot as plt\nplt.plot([1, 2])\nplt.savefig('/opt/x.png')")
+    record("Python: matplotlib savefig", "/tmp works, /opt fails",
+           f"{good.status} {good.stdout.strip()!r}, {bad.status} {bad.stderr.strip().splitlines()[-1][:60]!r}",
+           good.status == "ok" and good.stdout.strip() == "True" and bad.status == "error"
+           and ("Read-only" in bad.stderr or "denied" in bad.stderr))
+
+
+def test_python_flask_test_client_and_yaml(docker):
+    flask = docker.run("python", "from flask import Flask\napp = Flask(__name__)\n@app.route('/')\ndef index():\n"
+                                 "    return 'hi'\nresponse = app.test_client().get('/')\nprint(response.status_code, response.data)")
+    yaml = docker.run("python", "import yaml\nprint(yaml.safe_load('a: [1, 2]\\nb: x'))")
+    record("Python: Flask test client, yaml.safe_load", "200 b'hi'; dict",
+           f"{flask.stdout.strip()!r} / {yaml.stdout.strip()!r}",
+           flask.stdout.strip() == "200 b'hi'" and yaml.stdout.strip() == "{'a': [1, 2], 'b': 'x'}")
+
+
+def test_python_requests_fails_fast_with_a_connection_error(docker):
+    code = ("import requests\ntry:\n    requests.get('http://example.com', timeout=5)\n"
+            "except requests.exceptions.ConnectionError as error:\n    print('ConnectionError')\n")
+    result = docker.run("python", code)
+    record("Python: requests.get without network", "ConnectionError printed, run ends normally, fast",
+           f"{result.status}, {result.stdout.strip()!r}, {result.seconds:.1f}s",
+           result.status == "ok" and result.stdout.strip() == "ConnectionError" and result.seconds < 8 and not leftovers())
+
+
+def test_python_numpy_threads_do_not_exhaust_the_process_limit(docker):
+    result = docker.run("python", "import numpy as np\na = np.random.rand(200, 200)\nprint((a @ a).shape)")
+    record("Python: numpy matrix product (pids limit 64)", "(200, 200)", f"{result.status}, {result.stdout.strip()!r}",
+           result.status == "ok" and result.stdout.strip() == "(200, 200)")
+
+
+def test_javascript_require_and_import_of_image_packages(docker):
+    cjs = docker.run("javascript", "const _ = require('lodash');\nconst dayjs = require('dayjs');\n"
+                                   "const { v4 } = require('uuid');\nconst express = require('express');\n"
+                                   "console.log(_.chunk([1, 2, 3], 2).length, dayjs('2020-05-17').format('YYYY'), v4().length, typeof express);")
+    esm = docker.run("javascript", "import _ from 'lodash';\nimport dayjs from 'dayjs';\nimport { v4 } from 'uuid';\n"
+                                   "import express from 'express';\n"
+                                   "console.log(_.chunk([1, 2, 3], 2).length, dayjs('2020-05-17').format('YYYY'), v4().length, typeof express);")
+    record("JavaScript: require and import of lodash/express/dayjs/uuid", "2 2020 36 function, both ways",
+           f"{cjs.stdout.strip()!r} / {esm.stdout.strip()!r} {esm.stderr.strip()[-60:]!r}",
+           cjs.stdout.strip() == "2 2020 36 function" and esm.stdout.strip() == "2 2020 36 function")
+
+
+def test_javascript_dom_example_with_jsdom(docker):
+    code = ("function makeCard() {\n  const card = document.createElement('article');\n"
+            "  const title = document.createElement('h2');\n  title.textContent = 'Price unavailable';\n"
+            "  card.appendChild(title);\n  return card;\n}\nconst card = makeCard();\n"
+            "console.log(card.children[0].textContent);\nlocalStorage.setItem('k', 'v');\nconsole.log(localStorage.getItem('k'),"
+            " typeof window, typeof HTMLElement, typeof CustomEvent, card instanceof Node);\n")
+    from api.runnable import javascript_runnable, uses_dom
+    result = docker.run("javascript", code)
+    plain = docker.run("javascript", "console.log(typeof globalThis['doc' + 'ument'])")
+    record("JavaScript: DOM through jsdom", "Price unavailable / v object function function true; plain code has no document",
+           f"{result.stdout.split(chr(10))[:2]}, plain={plain.stdout.strip()!r}, {result.seconds:.1f}s",
+           result.status == "ok" and result.stdout.splitlines() == ["Price unavailable", "v object function function true"]
+           and plain.stdout.strip() == "undefined" and uses_dom(code) and javascript_runnable(code))
+
+
+def test_javascript_a_package_that_is_not_installed_gives_module_not_found(docker):
+    esm = docker.run("javascript", "import x from 'left-pad';\nconsole.log(1);")
+    cjs = docker.run("javascript", "require('left-pad');")
+    record("JavaScript: package not installed", "error, module-not-found",
+           f"{esm.status} {cjs.status}", esm.status == "error" and cjs.status == "error"
+           and "ERR_MODULE_NOT_FOUND" in esm.stderr and "MODULE_NOT_FOUND" in cjs.stderr)
+
+
+C_SQLITE = """#include <stdio.h>
+#include <sqlite3.h>
+int main(void) {
+    sqlite3 *db; sqlite3_stmt *st;
+    sqlite3_open(":memory:", &db);
+    sqlite3_exec(db, "CREATE TABLE t(a INT); INSERT INTO t VALUES (3),(4);", 0, 0, 0);
+    sqlite3_prepare_v2(db, "SELECT SUM(a) FROM t", -1, &st, 0);
+    sqlite3_step(st);
+    printf("%d\\n", sqlite3_column_int(st, 0));
+    sqlite3_finalize(st); sqlite3_close(db);
+    return 0;
+}
+"""
+CPP_LIBS = """#include <iostream>
+#include <nlohmann/json.hpp>
+#include <boost/algorithm/string.hpp>
+#include <zlib.h>
+#include <openssl/sha.h>
+#include <cstdio>
+int main() {
+    auto j = nlohmann::json::parse(R"({"name":"x","list":[1,2,3]})");
+    std::string s = "  Hello  "; boost::trim(s); boost::to_upper(s);
+    std::cout << j["name"].get<std::string>() << " " << j["list"].size() << " " << s << "\\n";
+    std::cout << std::hex << crc32(0L, (const Bytef*)"hello", 5) << "\\n";
+    unsigned char d[SHA256_DIGEST_LENGTH]; SHA256((const unsigned char*)"abc", 3, d);
+    for (int i = 0; i < 4; i++) std::printf("%02x", d[i]);
+    std::printf("\\n");
+}
+"""
+
+
+def test_c_sqlite_in_memory(docker):
+    result = docker.run("c", C_SQLITE)
+    record("C: sqlite3 in memory", "7", f"{result.status}/{result.phase}, {result.stdout.strip()!r}, {result.seconds:.1f}s",
+           result.status == "ok" and result.stdout.strip() == "7" and not leftovers())
+
+
+def test_cpp_nlohmann_boost_zlib_openssl_and_the_compile_time(docker):
+    result = docker.run("cpp", CPP_LIBS)
+    record("C++: nlohmann + Boost + zlib + OpenSSL", "x 3 HELLO / 3610a686 / ba7816bf",
+           f"{result.status}/{result.phase}, {result.stdout.split()}, {result.seconds:.1f}s, {result.stderr.strip()[-80:]!r}",
+           result.status == "ok" and result.stdout.split() == ["x", "3", "HELLO", "3610a686", "ba7816bf"] and not leftovers())
+
+
+def test_cpp_a_missing_header_is_a_compile_error(docker):
+    result = docker.run("cpp", "#include <nonexistent/thing.h>\nint main() { return 0; }\n")
+    record("C++: missing header", "error, phase compile", f"{result.status}/{result.phase}",
+           result.status == "error" and result.phase == "compile" and "nonexistent" in result.stderr)
+
+
+STUB = "def split_tags(tags):\n    # TODO: implement"
+
+
+def test_python_an_empty_stub_runs_as_submitted_and_a_filled_in_one_works(docker):
+    from api.runnable import python_runnable
+    stub = docker.run("python", STUB)
+    done = docker.run("python", "def split_tags(tags):\n    return [t.strip() for t in tags.split(',')]\n"
+                                "print(split_tags('a, b'))")
+    record("Python: empty stub as submitted, then filled in", "error IndentationError; ['a', 'b']; starter counts as runnable",
+           f"{stub.status}, {stub.stderr.strip().splitlines()[-1][:60]!r}, {done.stdout.strip()!r}",
+           stub.status == "error" and "IndentationError" in stub.stderr and done.stdout.strip() == "['a', 'b']"
+           and python_runnable(STUB))
+
+
+IMPORT_SAMPLE = ["urllib3", "certifi", "idna", "werkzeug", "jinja2", "starlette", "typing_extensions", "soupsieve"]
+IMPORT_SKIP = set()   # names that need something extra at import: none so far (all 71 import in the image)
+
+
+def test_python_dependency_modules_import(docker):
+    code = "".join(f"import {name}\n" for name in IMPORT_SAMPLE) + "print('imported', %d)" % len(IMPORT_SAMPLE)
+    result = docker.run("python", code)
+    record("Python: import urllib3 certifi idna werkzeug jinja2 starlette typing_extensions soupsieve", "all import",
+           f"{result.status}, {result.stdout.strip()!r}, {result.stderr.strip()[-60:]!r}",
+           result.status == "ok" and result.stdout.strip() == f"imported {len(IMPORT_SAMPLE)}")
+
+
+def test_python_every_name_in_the_generated_list_imports_or_is_on_the_skip_list(docker, monkeypatch):
+    from pathlib import Path
+    sandbox_env(monkeypatch, RUN_TIMEOUT_SECONDS="30", SANDBOX_MEMORY_MB="512")
+    names = [line for line in (Path(__file__).parent.parent / "docker" / "python-import-names.txt").read_text(encoding="utf-8").splitlines()
+             if line and not line.startswith("#")]
+    code = ("import importlib, warnings\nwarnings.simplefilter('ignore')\nbad = []\n"
+            f"for name in {names!r}:\n    try:\n        importlib.import_module(name)\n"
+            "    except Exception as error:\n        bad.append(name + ': ' + type(error).__name__)\n"
+            "print('BAD', bad)\nprint('COUNT', %d)" % len(names))
+    result = docker.run("python", code)
+    failed = [item.split(":")[0] for item in re.findall(r"'([^']+)'", result.stdout.split("BAD", 1)[-1].splitlines()[0])]
+    record(f"Python: all {len(names)} names of the generated list import", f"none fail (skip list {sorted(IMPORT_SKIP)})",
+           f"{result.status}, failed={failed}, {result.seconds:.1f}s",
+           result.status == "ok" and f"COUNT {len(names)}" in result.stdout and set(failed) <= IMPORT_SKIP)
+
+
+def test_javascript_dependency_packages_load(docker):
+    result = docker.run("javascript", "const qs = require('qs');\nimport('accepts').then(() => 0);\n"
+                                      "const debug = require('debug');\nconsole.log(qs.stringify({ a: 1 }), typeof debug);")
+    esm = docker.run("javascript", "import qs from 'qs';\nimport debug from 'debug';\nconsole.log(qs.parse('a=1').a, typeof debug);")
+    record("JavaScript: qs and debug (express dependencies)", "a=1 function; 1 function",
+           f"{result.stdout.strip()!r} / {esm.stdout.strip()!r}",
+           result.stdout.strip() == "a=1 function" and esm.stdout.strip() == "1 function")
 
 
 def test_zz_timings(capsys):

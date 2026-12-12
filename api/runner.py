@@ -13,6 +13,7 @@ and output. The container is always removed afterwards. Logs hold codes and coun
 Everything that differs between languages lives in ``LANGUAGES`` below; no other code branches on a language name.
 """
 import codecs
+import json
 import logging
 import re
 import secrets
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from api import settings
-from api.runnable import c_runnable, dedent, java_runnable, javascript_runnable, python_runnable
+from api.runnable import c_runnable, cpp_runnable, dedent, java_runnable, javascript_runnable, python_runnable, uses_dom
 
 log = logging.getLogger("skillverify.api")
 
@@ -34,25 +35,33 @@ log = logging.getLogger("skillverify.api")
 # max(SANDBOX_MEMORY_MB, min_memory_mb), at most MAX_MEMORY_MB (a number here is used as it is); pids: the process
 # limit; tmpfs: the options of the one writable folder, /tmp (compiled languages need ``exec``: the program lives there);
 # extra_env: more fixed -e values; compiled: True for a language with a compile step inside the same container;
-# dedent: remove the indentation all lines share before running (an excerpt cut out of a class); check: can the STARTER
-# code of a question be run as it stands (a heuristic, see api/runnable.py).
+# dedent: remove the indentation all lines share before running (an excerpt cut out of a class); config_env: (variable,
+# setting) pairs passed as -e from the settings; table: the program prints one JSON line that becomes ``result_table``
+# (SQL); workdir: the container working directory (-w; JavaScript: the folder that holds node_modules, so both
+# require() and import find the preinstalled packages); dom_command: a second CONSTANT command used when the code
+# mentions browser globals (JavaScript, with the jsdom prelude); check: can the STARTER code of a question be run as it
+# stands (a heuristic, see api/runnable.py). The default images are our own (docker/*.Dockerfile, built with
+# docker/build-images): a missing one makes the language unavailable ("image_missing"), it is never replaced by a plain
+# image.
 #
 # A compiled language runs ONE fixed ``sh -c`` script (a constant below; the student's code is never part of it). The
 # code arrives on stdin and the script writes it to a file under /tmp, compiles it and runs the result. A failed compile
 # ends the script with COMPILE_FAILED_CODE; a program that itself exits with that number is changed to 1 first, so the
 # program can never pretend to be a compile failure. Compiler messages go to stderr; the program's own stdin is empty.
 COMPILE_FAILED_CODE = 222
+# The link flags below match the libraries of the GCC image (docker/gcc.Dockerfile): sqlite3, zlib, OpenSSL, math,
+# threads. Linking a library a program does not use is harmless. nlohmann/json and Boost (headers only) need no flag.
 _AFTER_RUN = r"""rc=$?
 if [ "$rc" -eq 222 ]; then rc=1; fi
 if [ "$rc" -gt 128 ] && [ "$rc" -ne 137 ]; then echo "The program was stopped by signal $((rc - 128))." >&2; fi
 exit "$rc"
 """
 C_SCRIPT = r"""cat > /tmp/src.c || exit 222
-gcc -x c -O0 -o /tmp/prog /tmp/src.c -lm || exit 222
+gcc -x c -O0 -o /tmp/prog /tmp/src.c -lsqlite3 -lz -lssl -lcrypto -lm -lpthread || exit 222
 /tmp/prog </dev/null
 """ + _AFTER_RUN
 CPP_SCRIPT = r"""cat > /tmp/src.cpp || exit 222
-g++ -x c++ -std=c++17 -O0 -o /tmp/prog /tmp/src.cpp || exit 222
+g++ -x c++ -std=c++17 -O0 -o /tmp/prog /tmp/src.cpp -lsqlite3 -lz -lssl -lcrypto -lm -lpthread || exit 222
 /tmp/prog </dev/null
 """ + _AFTER_RUN
 # Java: the file must be named after its public class, so the name is read from the code INSIDE the container with a
@@ -71,27 +80,155 @@ case "$MAIN" in ""|*[!A-Za-z0-9_]*) MAIN="$PUB" ;; esac
 [ -f "/tmp/out/$MAIN.class" ] || MAIN=Main
 java -Xmx192m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:-UsePerfData -cp /tmp/out "$MAIN" </dev/null
 """ + _AFTER_RUN
+# SQL: a constant ``python -c`` program. The input is ONE JSON object on stdin, built by the API on the server:
+# {"setup": <the question's sample-database SQL>, "query": <the student's SQL>}. Nothing of it is ever part of the
+# command line. The program makes a throwaway in-memory SQLite database, loads the setup, runs the student's statements
+# one by one and prints ONE JSON line: {"columns", "rows", "rows_total", "truncated", "changes"} (columns is null when no
+# statement returned rows). An SQL error goes to stderr with exit code 1. Rows and cell sizes are capped; ATTACH,
+# DETACH, extension loading, virtual tables, triggers and any PRAGMA that is not a read-only table listing are refused.
+# PRAGMA query_only is NOT used: it also forbids CREATE TEMP TABLE, which a student may want; the database is a
+# throwaway that lives only for this run, so changing the sample tables hurts nobody.
+SQL_PROGRAM = r"""import json, os, re, sqlite3, sys
+MAX_ROWS = int(os.environ.get("SQL_MAX_ROWS", "200"))
+MAX_CHARS = int(os.environ.get("SQL_MAX_CHARS", "20000")) - 200
+CELL = 200
+COMMENTS = re.compile(r"--[^\n]*|/\*.*?(?:\*/|$)", re.S)
+READ_ONLY = ("table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list")
+VACUUM = re.compile(r"\A(?:\s|--[^\n]*\n|/\*.*?\*/)*vacuum\b", re.I | re.S)
+def fail(text, code=1):
+    sys.stderr.write(text + "\n")
+    sys.exit(code)
+def has_sql(text):
+    return bool(COMMENTS.sub(" ", text).replace(";", " ").strip())
+def split(text):
+    out, buf = [], ""
+    parts = text.split(";")
+    for number, part in enumerate(parts):
+        buf += part
+        if number < len(parts) - 1:
+            buf += ";"
+            if sqlite3.complete_statement(buf):
+                out.append(buf)
+                buf = ""
+    out.append(buf)
+    return [s for s in out if has_sql(s)]
+def authorize(action, first, second, *rest):
+    if action in (24, 25, 29, 30, 7, 5):  # ATTACH, DETACH, CREATE/DROP VTABLE, CREATE TRIGGER, CREATE TEMP TRIGGER
+        return sqlite3.SQLITE_DENY
+    if action == 19:  # PRAGMA
+        return sqlite3.SQLITE_OK if (first or "").lower() in READ_ONLY else sqlite3.SQLITE_DENY
+    if action == 31 and (second or "").lower() == "load_extension":
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+def cell(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value if abs(value) <= 2 ** 53 else str(value)
+    if isinstance(value, float):
+        return value if value - value == 0 else str(value)
+    if isinstance(value, bytes):
+        return "<%d bytes>" % len(value)
+    text = str(value)
+    return text if len(text) <= CELL else text[:CELL] + "..."
+try:
+    job = json.loads(sys.stdin.read())
+    setup, query = job["setup"], job["query"]
+    if not isinstance(setup, str) or not isinstance(query, str):
+        raise ValueError
+except Exception:
+    fail("The request could not be read.", 2)
+statements = split(query)
+if not statements:
+    fail("There is no SQL to run.")
+conn = sqlite3.connect(":memory:", isolation_level=None)
+try:
+    conn.execute("PRAGMA max_page_count=2000")
+    conn.execute("PRAGMA hard_heap_limit=67108864")
+    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1000000)
+except Exception:
+    pass
+steps = [0]
+def tick():
+    steps[0] += 1
+    return 1 if steps[0] > 200000 else 0
+conn.set_progress_handler(tick, 10000)
+conn.set_authorizer(authorize)
+try:
+    conn.executescript(setup)
+except Exception:
+    fail("The sample data could not be loaded.", 3)
+base = conn.total_changes
+shown = None
+for statement in statements:
+    if VACUUM.match(statement):
+        fail("VACUUM is not allowed here.")
+    try:
+        cursor = conn.execute(statement)
+        if cursor.description is not None:
+            columns = [str(d[0])[:CELL] for d in cursor.description]
+            rows, total = [], 0
+            for row in cursor:
+                total += 1
+                if len(rows) < MAX_ROWS:
+                    rows.append([cell(v) for v in row])
+            shown = (columns, rows, total)
+    except sqlite3.OperationalError as exc:
+        fail("The query used too many steps and was stopped." if "interrupted" in str(exc) else str(exc))
+    except sqlite3.Error as exc:
+        fail(str(exc))
+    except Exception:
+        fail("The query could not be run.")
+changes = conn.total_changes - base
+columns, rows, total = shown if shown is not None else (None, [], 0)
+truncated = total > len(rows)
+while True:
+    line = json.dumps({"columns": columns, "rows": rows, "rows_total": total, "truncated": truncated,
+                       "changes": changes or None if shown is not None else changes}, separators=(",", ":"))
+    if len(line) <= MAX_CHARS or not rows:
+        break
+    rows = rows[:len(rows) // 2]
+    truncated = True
+print(line)
+"""
 _PLAIN_TMPFS = "rw,size=16m"
 _EXEC_TMPFS = "rw,exec,nosuid,size=64m"
 _COMPILED_ENV = ["TMPDIR=/tmp", "HOME=/tmp"]
+_SQL_ENV = [("SQL_MAX_ROWS", "max_sql_rows"), ("SQL_MAX_CHARS", "max_output_chars")]  # (variable, setting): from settings
 MAX_MEMORY_MB = 1024
+NODE_WORKDIR = "/opt/sandbox"                      # holds node_modules (docker/node.Dockerfile)
+DOM_PRELUDE = "/opt/sandbox/dom-prelude.cjs"       # a constant file in the Node image (docker/dom-prelude.cjs)
+BUILD_HINT = "Build the sandbox images: run docker\\build-images.bat (Windows) or sh docker/build-images.sh."
 
 LANGUAGES: dict[str, dict] = {
-    "python": {"name": "Python", "image_setting": "SANDBOX_IMAGE_PYTHON", "default_image": "python:3.12-alpine",
-               "command": ["python", "-"], "memory_mb": None, "min_memory_mb": 0, "pids": 64, "tmpfs": _PLAIN_TMPFS,
-               "extra_env": [], "compiled": False, "dedent": True, "check": python_runnable},
-    "javascript": {"name": "JavaScript", "image_setting": "SANDBOX_IMAGE_NODE", "default_image": "node:22-alpine",
+    # Python: numpy + pandas + scikit-learn + matplotlib imported together peak at about 145 MB, so 256 MB (measured)
+    "python": {"name": "Python", "image_setting": "SANDBOX_IMAGE_PYTHON", "default_image": "skillverify/python:1",
+               "command": ["python", "-"], "memory_mb": None, "min_memory_mb": 256, "pids": 64, "tmpfs": _PLAIN_TMPFS,
+               "extra_env": [], "compiled": False, "dedent": True, "config_env": [], "table": False, "workdir": None,
+               "dom_command": None, "check": python_runnable},
+    "javascript": {"name": "JavaScript", "image_setting": "SANDBOX_IMAGE_NODE", "default_image": "skillverify/node:1",
                    "command": ["node", "-"], "memory_mb": None, "min_memory_mb": 0, "pids": 64, "tmpfs": _PLAIN_TMPFS,
-                   "extra_env": [], "compiled": False, "dedent": True, "check": javascript_runnable},
-    "c": {"name": "C", "image_setting": "SANDBOX_IMAGE_GCC", "default_image": "gcc:14",
+                   "extra_env": [], "compiled": False, "dedent": True, "config_env": [], "table": False,
+                   "workdir": NODE_WORKDIR, "dom_command": ["node", "-r", DOM_PRELUDE, "-"], "check": javascript_runnable},
+    "c": {"name": "C", "image_setting": "SANDBOX_IMAGE_GCC", "default_image": "skillverify/gcc:1",
           "command": ["sh", "-c", C_SCRIPT], "memory_mb": None, "min_memory_mb": 256, "pids": 128, "tmpfs": _EXEC_TMPFS,
-          "extra_env": _COMPILED_ENV, "compiled": True, "dedent": False, "check": c_runnable},
-    "cpp": {"name": "C++", "image_setting": "SANDBOX_IMAGE_GCC", "default_image": "gcc:14",
-            "command": ["sh", "-c", CPP_SCRIPT], "memory_mb": None, "min_memory_mb": 384, "pids": 128,
-            "tmpfs": _EXEC_TMPFS, "extra_env": _COMPILED_ENV, "compiled": True, "dedent": False, "check": c_runnable},
+          "extra_env": _COMPILED_ENV, "compiled": True, "dedent": False, "config_env": [], "table": False,
+          "workdir": None, "dom_command": None, "check": c_runnable},
+    # C++: compiling a program that includes nlohmann/json.hpp needs more than 320 MB (measured), so 512 MB
+    "cpp": {"name": "C++", "image_setting": "SANDBOX_IMAGE_GCC", "default_image": "skillverify/gcc:1",
+            "command": ["sh", "-c", CPP_SCRIPT], "memory_mb": None, "min_memory_mb": 512, "pids": 128,
+            "tmpfs": _EXEC_TMPFS, "extra_env": _COMPILED_ENV, "compiled": True, "dedent": False, "config_env": [],
+            "table": False, "workdir": None, "dom_command": None, "check": cpp_runnable},
     "java": {"name": "Java", "image_setting": "SANDBOX_IMAGE_JAVA", "default_image": "eclipse-temurin:21-jdk-alpine",
              "command": ["sh", "-c", JAVA_SCRIPT], "memory_mb": None, "min_memory_mb": 512, "pids": 256,
-             "tmpfs": _EXEC_TMPFS, "extra_env": _COMPILED_ENV, "compiled": True, "dedent": False, "check": java_runnable},
+             "tmpfs": _EXEC_TMPFS, "extra_env": _COMPILED_ENV, "compiled": True, "dedent": False, "config_env": [],
+             "table": False, "workdir": None, "dom_command": None, "check": java_runnable},
+    # SQL: the Python image, run like Python but with its own small memory limit (128 MB: sqlite3 only, no packages);
+    # the question's sample database decides whether it can run (see assessments)
+    "sql": {"name": "SQL", "image_setting": "SANDBOX_IMAGE_PYTHON", "default_image": "skillverify/python:1",
+            "command": ["python", "-c", SQL_PROGRAM], "memory_mb": None, "min_memory_mb": 0, "pids": 64,
+            "tmpfs": _PLAIN_TMPFS, "extra_env": [], "compiled": False, "dedent": False, "config_env": _SQL_ENV,
+            "table": True, "workdir": None, "dom_command": None, "check": lambda code: True},
 }
 IMAGES = {spec["image_setting"]: spec["default_image"] for spec in LANGUAGES.values()}
 
@@ -132,6 +269,7 @@ class RunResult:
     truncated: bool = False
     phase: str = "run"                # "run" now; "compile" will be added with the compiled languages
     reason: Optional[str] = None      # for unavailable: docker_not_running | image_missing | disabled
+    result_table: Optional[dict] = None  # SQL only: {"columns", "rows", "rows_total", "truncated", "changes"}
 
 
 @dataclass(frozen=True)
@@ -160,8 +298,11 @@ class Availability:
         return None if all(self.languages.values()) else "image_missing"
 
     def health(self) -> dict:
-        return {"enabled": self.enabled, "available": self.available, "languages": dict(self.languages),
-                "reason": self.reason}
+        found = {"enabled": self.enabled, "available": self.available, "languages": dict(self.languages),
+                 "reason": self.reason}
+        if self.reason == "image_missing":
+            found["hint"] = BUILD_HINT  # the owner's next step; no student sees health
+        return found
 
 
 class Runner(ABC):
@@ -398,17 +539,22 @@ class DockerRunner(Runner):
     def _settings() -> dict:
         return settings.sandbox(IMAGES)
 
-    def command(self, language: str, name: str) -> list[str]:
-        """The exact argument list of one run (public so the tests can check every flag)."""
+    def command(self, language: str, name: str, dom: bool = False) -> list[str]:
+        """The exact argument list of one run (public so the tests can check every flag). ``dom`` picks the second
+        constant command of a language that has one (JavaScript with the jsdom prelude); it never changes the text."""
         config, spec = self._settings(), LANGUAGES[language]
+        program = spec["dom_command"] if dom and spec["dom_command"] else spec["command"]
         memory = f"{spec['memory_mb'] or min(MAX_MEMORY_MB, max(config['memory_mb'], spec['min_memory_mb']))}m"
         return [DOCKER, "run", "--rm", "-i", "--name", name, "--pull", "never", "--network", "none",
                 "--memory", memory, "--memory-swap", memory, "--cpus", f"{config['cpus']:g}",
                 "--pids-limit", str(spec["pids"]), "--read-only", "--tmpfs", f"/tmp:{spec['tmpfs']}", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--user", RUN_USER,
                 "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONUNBUFFERED=1",
-                *[part for value in spec["extra_env"] for part in ("-e", value)], "--ulimit", OPEN_FILES,
-                config["images"][spec["image_setting"]], *spec["command"]]
+                *[part for value in spec["extra_env"] for part in ("-e", value)],
+                *[part for variable, key in spec["config_env"] for part in ("-e", f"{variable}={config[key]}")],
+                "--ulimit", OPEN_FILES,
+                *(["-w", spec["workdir"]] if spec["workdir"] else []),
+                config["images"][spec["image_setting"]], *program]
 
     # -- availability ---------------------------------------------------------------------------------------------------
     def availability(self) -> Availability:
@@ -478,7 +624,8 @@ class DockerRunner(Runner):
             code = dedent(code)  # an excerpt cut out of a class has every line indented
         limit = config["timeout_seconds"] + (config["compile_extra_seconds"] if spec["compiled"] else 0)
         try:
-            outcome = _run_process(self._executor, self.command(language, name), name, code.encode("utf-8"),
+            outcome = _run_process(self._executor, self.command(language, name, bool(spec["dom_command"]) and uses_dom(code)),
+                                   name, code.encode("utf-8"),
                                    limit, config["max_output_chars"])
         except OSError:
             return RunResult("unavailable", reason="docker_not_running")
@@ -493,12 +640,35 @@ class DockerRunner(Runner):
         elif spec["compiled"] and outcome.exit_code == COMPILE_FAILED_CODE:
             return RunResult("error", outcome.stdout, stderr, None, outcome.seconds, outcome.truncated, "compile")
         elif outcome.exit_code == 0:
+            if spec["table"]:
+                return _table_result(outcome)
             status = "ok"
         else:
             status = "error"
             if outcome.exit_code == OOM_EXIT_CODE:
                 stderr = _line(stderr, "The run was stopped because it used too much memory.")
         return RunResult(status, outcome.stdout, stderr, outcome.exit_code, outcome.seconds, outcome.truncated)
+
+
+_TABLE_KEYS = {"columns", "rows", "rows_total", "truncated", "changes"}
+
+
+def _table_result(outcome: _Outcome) -> RunResult:
+    """The result of a SQL run: the program's one JSON line becomes ``result_table`` (null when no statement returned
+    rows, with a one-line stdout instead). A line that cannot be read is an error, never a crash."""
+    try:
+        data = json.loads(outcome.stdout.strip().splitlines()[-1])
+        if (not isinstance(data, dict) or set(data) != _TABLE_KEYS or not isinstance(data["rows"], list)
+                or not (data["columns"] is None or isinstance(data["columns"], list))):
+            raise ValueError
+    except (IndexError, ValueError):
+        return RunResult("error", "", "The result could not be read.", outcome.exit_code, outcome.seconds,
+                         outcome.truncated)
+    if data["columns"] is None:
+        changes = data["changes"] or 0
+        text = "OK." if not changes else f"OK. {changes} row{'' if changes == 1 else 's'} changed."
+        return RunResult("ok", text, outcome.stderr, 0, outcome.seconds, outcome.truncated)
+    return RunResult("ok", "", outcome.stderr, 0, outcome.seconds, outcome.truncated, result_table=data)
 
 
 def _line(text: str, line: str) -> str:

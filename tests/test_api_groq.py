@@ -150,7 +150,7 @@ def test_a_groq_run_reports_the_groq_model_and_no_fallback(gw):
     status = gw.ask(gw.analysis())
     assert status["state"] == "done" and len(status["result"]["questions"]) == 3
     assert status["meta"] == {"model": GROQ, "fallback_used": False, "models_used": {GROQ: 3}, "fallbacks": 0}
-    assert gw.built == ["openai/gpt-oss-120b"] and gw.groq.groq_calls == 3
+    assert gw.built == ["openai/gpt-oss-120b"] and gw.groq.groq_calls == 4  # 3 questions + the SQL question's sample data
     assert gw.fleet.question_calls() == {"model-a": 0, "model-b": 0, "model-c": 0}  # Gemini was not called for questions
 
 
@@ -191,7 +191,7 @@ def test_groq_413_moves_this_request_to_gemini_without_cooling_groq(make_env, cl
     status = world.ask(world.analysis())
     assert status["state"] == "done" and len(status["result"]["questions"]) == 3
     assert world.fleet.question_calls()["model-a"] == 1  # only the oversized request went to Gemini
-    assert world.groq.groq_calls == 3  # the refused one, then the other two requests back on Groq
+    assert world.groq.groq_calls == 4  # the refused one, the other two back on Groq, and the SQL sample-data request
     assert states(world)[0] == (GROQ, "ready", 0)
     assert status["meta"]["model"] == GROQ and status["meta"]["fallback_used"] is False
 
@@ -300,7 +300,7 @@ def test_an_unusable_groq_answer_counts_as_bad_json_and_its_one_repair_attempt_g
     status = world.ask(world.analysis())
     result = status["result"]
     assert status["state"] == "done" and len(result["questions"]) == 3 and result["dropped"] == []
-    assert world.groq.groq_calls == 3  # the repair of the unusable answer went to another ready model, not to Groq
+    assert world.groq.groq_calls == 4  # the repair went to another ready model, not to Groq (+1: the SQL sample-data request)
     assert world.fleet.question_calls()["model-a"] == 1
     # a repair elsewhere is not a handover (no failed call): Groq still wrote two, Gemini wrote the repaired one
     assert status["meta"] == {"model": GROQ, "fallback_used": False, "models_used": {GROQ: 2, "model-a": 1}, "fallbacks": 0}

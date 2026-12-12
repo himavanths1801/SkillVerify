@@ -264,6 +264,12 @@ _SANDBOX_NUMBERS = (  # (key, environment variable, default, (low, high), type)
     ("min_gap_seconds", "RUN_MIN_GAP_SECONDS", 2, (0, 30), int),
     ("max_per_assessment", "RUN_MAX_PER_ASSESSMENT", 60, (5, 500), int),
     ("compile_extra_seconds", "COMPILE_EXTRA_SECONDS", 10, (0, 30), int),  # added to the time limit of compiled languages
+    ("max_sql_rows", "SANDBOX_MAX_SQL_ROWS", 200, (10, 1000), int),        # rows of a SQL result sent to the student
+    # The sample database of a SQL question (checked when it is made, in api/sampledb.py).
+    ("sample_max_tables", "SAMPLE_MAX_TABLES", 6, (1, 12), int),
+    ("sample_max_rows", "SAMPLE_MAX_ROWS", 200, (1, 1000), int),           # per table
+    ("sample_max_chars", "SAMPLE_MAX_CHARS", 60000, (1000, 200000), int),  # of the setup SQL
+    ("sample_max_columns", "SAMPLE_MAX_COLUMNS", 40, (1, 100), int),       # per table
 )
 _TRUE, _FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
 

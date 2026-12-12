@@ -106,8 +106,8 @@ def custom(make_env, clock, folder, monkeypatch, starters, fake=None):
     return rig
 
 
-STARTERS = [("a.py", "import os\nprint(os.getcwd())"), ("a.py", "import requests\nrequests.get('x')"),
-            ("a.py", "def f(:\n pass"), ("a.js", "console.log(1);"), ("a.js", "document.title = 'x';"),
+STARTERS = [("a.py", "import os\nprint(os.getcwd())"), ("a.py", "import tensorflow as tf\ntf.constant(1)"),
+            ("a.py", "def f(:\n pass"), ("a.js", "console.log(1);"), ("a.js", "import React from 'react';"),
             ("a.jsx", "const A = () => <div/>;"), ("q.sql", "SELECT 1;"), ("notes.md", "print(1)")]
 
 
@@ -121,7 +121,7 @@ def test_runnable_questions_are_decided_from_the_starter_code(make_env, clock, f
 def test_not_runnable_questions_answer_not_runnable_and_run_nothing(make_env, clock, folder, monkeypatch):
     fake = ScriptRunner()
     rig = custom(make_env, clock, folder, monkeypatch, [STARTERS[i] for i in (0, 1, 2, 4, 5)], fake)
-    for number in (2, 3, 4, 5):  # third-party import, unparsable, DOM javascript, jsx
+    for number in (2, 3, 4, 5):  # package not in the image, unparsable, a React import, jsx
         response = run(rig, f"q_{number:04d}")
         assert response.status == 200 and response.json() == {"status": "not_runnable"}, number
     shapes = custom(make_env, clock, folder.parent / "two", monkeypatch, STARTERS[5:], fake)
@@ -139,10 +139,10 @@ def test_health_has_a_sandbox_block_of_booleans_and_codes(make_env, monkeypatch)
                         ("none", None)):
         seen[label] = make_env(runner=fake).client.request("GET", "/api/health").json()["sandbox"]
     assert seen["ready"] == {"enabled": True, "available": True, "languages": ALL_TRUE, "reason": None}
-    assert list(seen["ready"]["languages"]) == ["python", "javascript", "c", "cpp", "java"]
+    assert list(seen["ready"]["languages"]) == ["python", "javascript", "c", "cpp", "java", "sql"]
     assert seen["down"] == {"enabled": True, "available": False, "languages": ALL_FALSE, "reason": "docker_not_running"}
     assert seen["image"] == {"enabled": True, "available": True, "languages": {**ALL_TRUE, "javascript": False},
-                             "reason": "image_missing"}
+                             "reason": "image_missing", "hint": runner.BUILD_HINT}
     assert seen["off"]["reason"] == "disabled" and seen["off"]["enabled"] is False
     assert seen["none"] == {"enabled": False, "available": False, "languages": ALL_FALSE, "reason": "disabled"}
 
@@ -150,7 +150,7 @@ def test_health_has_a_sandbox_block_of_booleans_and_codes(make_env, monkeypatch)
 def test_health_follows_the_language_table(make_env, monkeypatch):
     monkeypatch.setitem(runner.LANGUAGES, "go", {**runner.LANGUAGES["python"], "name": "Go"})
     health = make_env(runner=None).client.request("GET", "/api/health").json()["sandbox"]
-    assert set(health["languages"]) == {"python", "javascript", "c", "cpp", "java", "go"}
+    assert set(health["languages"]) == {"python", "javascript", "c", "cpp", "java", "sql", "go"}
 
 
 # --------------------------------------------------------------------------

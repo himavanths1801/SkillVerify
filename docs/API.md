@@ -688,9 +688,10 @@ code that is not empty and not just the starter code). It never returns question
 | `POST .../start` | Sets `started_at` once (a second call changes nothing and does not restart the timer); `deadline = started_at + time_limit`. Returns the in-progress payload. The 7-day expiry applies only before the start. |
 | `PUT .../answers/{question_id}` | Body `{"code": "..."}`; saves (overwrites) exactly as typed. Returns `{saved_at, seconds_left}`. At most 100 000 characters. |
 | `POST .../submit` | `{state: "submitted"}`; `submitted_automatically` false. |
-| `POST .../run` | Body `{"question_id", "code"}`: runs the editor's current code once in the sandbox (Python and JavaScript only). See "Code runner". |
+| `POST .../run` | Body `{"question_id", "code"}`: runs the editor's current code once in the sandbox (Python, JavaScript, C, C++, Java and SQL). See "Code runner". |
 
-An in-progress question is exactly `{id, number, kind, language, text, starter_code, code, can_run}`; `code` is the
+An in-progress question is exactly `{id, number, kind, language, text, starter_code, code, can_run}` (plus `sample_tables`
+for a SQL question with a sample database, see below); `code` is the
 latest saved code (the starter code until the first save) and `can_run` is `true` only when the sandbox can run that
 language right now AND the question is runnable (see "Code runner"). `first_name` is the first
 word of the candidate's name (null when there is no name); the last name and e-mail are never sent.
@@ -738,7 +739,8 @@ background thread. After an automatic submit a save answers `409 time_is_up`.
 ## Code runner
 
 The student's Run button runs Python, plain JavaScript, C, C++ and Java in a short-lived Docker container. It is plain Docker (not
-Judge0, which needs cgroup v1). React, TypeScript, SQL and every other language stay "reviewed from your code" (SQL is not part of the runner). A run
+Judge0, which needs cgroup v1). SQL runs too, against a sample database that ships with the question (see "SQL questions and the sample database").
+React, TypeScript and every other language stay "reviewed from your code". A run
 result is only shown to the student: it is **not stored** and **not graded** (grading is a later step).
 
 ### What was found (Step 0, by reading the code before the change)
@@ -760,12 +762,12 @@ deadline on: a save is still welcome during the 10-second grace, a run is not; a
 
 | Answer | When |
 |---|---|
-| `{"status": "not_runnable"}` | the question is not Python or JavaScript, or its starter code fails the check below |
+| `{"status": "not_runnable"}` | the question is in a language the runner does not run, its starter code fails the check below, or it is a SQL question without a sample database |
 | `{"status": "unavailable", "reason": "docker_not_running" \| "image_missing" \| "disabled"}` | the sandbox is off or cannot run this language right now |
 | `{"status": "limit"}` | `RUN_MAX_PER_ASSESSMENT` runs were used |
 | `{"status": "wait", "retry_after_seconds": n}` | less than `RUN_MIN_GAP_SECONDS` since this assessment's last run |
 | `{"status": "busy"}` | `SANDBOX_MAX_CONCURRENT` runs are going; the request is not queued, and a busy answer does not count |
-| `{"status": "ok" \| "error" \| "timeout", "stdout", "stderr", "exit_code", "seconds", "truncated", "phase"}` | it ran. `ok` = exit code 0; `error` = non-zero (or stopped for printing too much, or killed for memory: `stderr` says so in a plain line); `timeout` carries "The run took longer than N seconds and was stopped." in `stderr`. `seconds` has one decimal; `exit_code` is null when the run was stopped. `phase` is `"compile"` when a compiled language failed to compile (`status: "error"`, the compiler's messages in `stderr`, `exit_code` null) and `"run"` otherwise. |
+| `{"status": "ok" \| "error" \| "timeout", "stdout", "stderr", "exit_code", "seconds", "truncated", "phase"}` | it ran. `ok` = exit code 0; `error` = non-zero (or stopped for printing too much, or killed for memory: `stderr` says so in a plain line); `timeout` carries "The run took longer than N seconds and was stopped." in `stderr`. `seconds` has one decimal; `exit_code` is null when the run was stopped. `phase` is `"compile"` when a compiled language failed to compile (`status: "error"`, the compiler's messages in `stderr`, `exit_code` null) and `"run"` otherwise. For a **SQL** question the answer also has `result_table` (below). A SQL submission with no SQL in it (empty, or only comments and semicolons) is answered `status: "error"`, `stderr: "There is no SQL to run."`, `result_table: null`, without starting a container and without counting as a run. |
 
 The counters (last run time and number of runs per assessment) are **in memory only**: a server restart resets them.
 Nothing else about a run is kept: not the code, not the output. Logs hold the assessment id, the language, the status
@@ -834,12 +836,12 @@ stdin. Quotes, `$(...)`, backticks, `;` and a line `EOF` in the code are plain t
 - **Deadline.** `RUN_TIMEOUT_SECONDS` plus `COMPILE_EXTRA_SECONDS` (compiled languages only) is the one deadline for compile
   and run together; a timeout answers `timeout` with "The run took longer than N seconds and was stopped." (N is the total).
   Kill, `docker rm -f`, the output cap (compiler output counts), concurrency and the gap and total caps are unchanged.
-- **Resources** (table fields): memory is `max(SANDBOX_MEMORY_MB, minimum)` and at most 1024 MB, minimums C 256, C++ 384,
-  Java 512; process limit C and C++ 128, Java 256 (the JVM and compilers start many threads); `/tmp` is
+- **Resources** (table fields): memory is `max(SANDBOX_MEMORY_MB, minimum)` and at most 1024 MB, minimums Python 256, C 256, C++ 512,
+  Java 512 (SQL has none: it keeps `SANDBOX_MEMORY_MB`, 128 MB by default); process limit C and C++ 128, Java 256 (the JVM and compilers start many threads); `/tmp` is
   `rw,exec,nosuid,size=64m` (Docker mounts tmpfs `noexec`, and the compiled program lives in `/tmp`); plus
   `-e TMPDIR=/tmp -e HOME=/tmp`. Python and JavaScript keep exactly their earlier flags (64 processes, `rw,size=16m`).
-- Images: C and C++ share `SANDBOX_IMAGE_GCC` (`gcc:14`), Java uses `SANDBOX_IMAGE_JAVA` (`eclipse-temurin:21-jdk-alpine`).
-  Pull once: `docker pull gcc:14` and `docker pull eclipse-temurin:21-jdk-alpine`. Availability is checked once per image.
+- Images: C and C++ share `SANDBOX_IMAGE_GCC` (`skillverify/gcc:1`, see "Sandbox images and packages"), Java uses
+  `SANDBOX_IMAGE_JAVA` (`eclipse-temurin:21-jdk-alpine`, `docker pull eclipse-temurin:21-jdk-alpine`). Availability is checked once per image.
 - Known limits: the first run of a compiled language is slower (a hello world takes about 1 s for C, 1 to 1.5 s for C++, 2 s
   for Java; compile is included); only the one file is sent, so local headers and project dependencies are not available;
   Java needs a class with a `main` method; programs cannot read input (stdin is empty).
@@ -870,11 +872,12 @@ pulled in the middle of a student's run (the availability check normally prevent
 - **Concurrency:** a semaphore of `SANDBOX_MAX_CONCURRENT`; none free means `busy` at once.
 - **Availability** (cached 30 seconds): `docker version`, then `docker image inspect <image>` per language. Docker not
   reachable: `reason: "docker_not_running"`; an image missing: `"image_missing"` for that language. Nothing is pulled
-  for the student. Pull once: `docker pull python:3.12-alpine` and `docker pull node:22-alpine`.
+  for the student. Build the three images once: `docker\build-images.bat` (see "Sandbox images and packages").
 - **Start-up clean-up:** if Docker is available, containers named `sv-run-*` (`docker ps -aq --filter name=sv-run-`) are
   removed with `docker rm -f`; a failure is one plain log line and never stops the app.
 - **Health:** `sandbox: {enabled, available, languages: {<language>: bool}, reason}`. `reason` is `null`, `"disabled"`,
-  `"docker_not_running"` or `"image_missing"` (some image missing).
+  `"docker_not_running"` or `"image_missing"` (some image missing). With `"image_missing"` there is also a `hint` that
+  tells the owner to run the build script. There is no silent fallback to a plain image.
 
 ### New settings (environment or `.env`; a bad value is the default with one plain log line that never shows it)
 
@@ -888,11 +891,249 @@ pulled in the middle of a student's run (the availability check normally prevent
 | `SANDBOX_MAX_CONCURRENT` | 2 | 1 to 8 |
 | `RUN_MIN_GAP_SECONDS` | 2 | 0 to 30 (per assessment) |
 | `RUN_MAX_PER_ASSESSMENT` | 60 | 5 to 500 |
-| `SANDBOX_IMAGE_PYTHON` | `python:3.12-alpine` | `[a-z0-9._/:-]+`, else the default |
-| `SANDBOX_IMAGE_NODE` | `node:22-alpine` | `[a-z0-9._/:-]+`, else the default |
-| `SANDBOX_IMAGE_GCC` | `gcc:14` | `[a-z0-9._/:-]+`, else the default (C and C++) |
+| `SANDBOX_IMAGE_PYTHON` | `skillverify/python:1` | `[a-z0-9._/:-]+`, else the default |
+| `SANDBOX_IMAGE_NODE` | `skillverify/node:1` | `[a-z0-9._/:-]+`, else the default |
+| `SANDBOX_IMAGE_GCC` | `skillverify/gcc:1` | `[a-z0-9._/:-]+`, else the default (C and C++) |
 | `SANDBOX_IMAGE_JAVA` | `eclipse-temurin:21-jdk-alpine` | `[a-z0-9._/:-]+`, else the default |
 | `COMPILE_EXTRA_SECONDS` | 10 | 0 to 30 (added to the time limit of compiled languages only) |
+| `SANDBOX_MAX_SQL_ROWS` | 200 | 10 to 1000 (rows of a SQL result sent to the student) |
+| `SAMPLE_MAX_TABLES` | 6 | 1 to 12 (tables and views in one sample database) |
+| `SAMPLE_MAX_ROWS` | 200 | 1 to 1000 (rows per table) |
+| `SAMPLE_MAX_CHARS` | 60000 | 1000 to 200000 (characters of setup SQL) |
+| `SAMPLE_MAX_COLUMNS` | 40 | 1 to 100 (columns per table) |
+
+### Sandbox images and packages
+
+Student code runs in our own images with a fixed, reviewed set of common packages **baked in at build time**. Runs
+stay `--network none`, and nothing is ever installed at run time. A starter that imports a package which is not on the
+lists below keeps its question "reviewed from your code" (not runnable): there is no "install whatever the repo needs".
+
+| Image | Tag | Built from | Used by | On disk |
+|---|---|---|---|---|
+| Python | `skillverify/python:1` | `python:3.12-slim` (Debian, so the numeric wheels install without compiling) | Python and SQL | 920 MB |
+| Node | `skillverify/node:1` | `node:22-alpine` | JavaScript | 297 MB |
+| GCC | `skillverify/gcc:1` | `gcc:14` | C and C++ | 2.38 GB (the `gcc:14` base is 2.18 GB) |
+
+Java is not part of this: it keeps `eclipse-temurin:21-jdk-alpine` and has no extra libraries.
+
+**Building.** `docker\build-images.bat` (Windows) or `sh docker/build-images.sh` builds all three and prints their tags and
+sizes; see `docker/README.md` (also how to rebuild after editing a list). The first build downloads packages and base
+images (about two minutes with a warm cache). One source of truth per language lives in `docker/`:
+`python-requirements.txt` (pinned, with `python-constraints.txt` for the dependencies of those packages),
+`node-packages.json` (pinned) and `gcc.Dockerfile`. `api/runnable.py` holds the matching allowlists (`PYTHON_PACKAGES`,
+`NODE_PACKAGES`, the header lists) and tests keep them in step without Docker: every installed package has an entry and
+every entry is installed. The image settings (`SANDBOX_IMAGE_PYTHON`, `SANDBOX_IMAGE_NODE`, `SANDBOX_IMAGE_GCC`) default
+to these tags. A missing image is reported as `image_missing` for its languages (health carries a `hint` naming the
+build script); the old plain images are never used instead.
+
+**Isolation is unchanged:** `--network none`, `--read-only`, `--cap-drop ALL`, `--user 65534:65534`, `no-new-privileges`,
+pids, memory, CPU and open-file limits, the code on stdin only, nothing stored. The Python image sets `HOME=/tmp`,
+`MPLCONFIGDIR=/tmp/mpl`, `MPLBACKEND=Agg`, `PYTHONDONTWRITEBYTECODE=1` and `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
+`MKL_NUM_THREADS` = 1 (otherwise numpy can use up the process limit), so a read-only root filesystem works.
+
+**No network at run time.** Code that tries the network fails with the normal error. For example
+`requests.get("http://example.com")` raises `requests.exceptions.ConnectionError` (it fails in under a second, it does not
+hang) and the run ends normally. This is expected: the packages are there so imports work, not so code can fetch things.
+
+**What counts as installed: everything in the image, dependencies included.** The "can this run?" check does not use
+the chosen lists below on their own: real code also imports packages that are only there because something else needs them
+(`urllib3`, `certifi`, `idna`, `charset_normalizer`, `werkzeug`, `jinja2`, `markupsafe`, `itsdangerous`, `blinker`,
+`starlette`, `anyio`, `typing_extensions`, `soupsieve`, and for Node `qs`, `debug`, `accepts`...). The truth comes from the
+image, in two generated files that are committed in `docker/`:
+
+* `python-import-names.txt` (71 names) is made by `docker/list-python-modules.py`, run inside `skillverify/python:1`
+  (`importlib.metadata.packages_distributions()`). `api/runnable.py` allows the standard library plus these names; if the file is
+  missing it falls back to the import names of `PYTHON_PACKAGES`. Excluded by the script: `__pycache__` and `_yaml` (private helpers;
+  `_pytest` is kept, it is pytest's real import name), standard library names (allowed anyway) and the project-like names
+  `test`, `tests`, `testing`, `util`, `utils`, `main`, `app`, `config`, `models`, `solution`, `src`, `lib`, `common`, `core`,
+  `helpers`, `settings`, `setup`, `docs`, `examples`, `scripts`, `benchmarks`. None of those was installed in the image, so the
+  rule is a guard for future rebuilds. `six` is not installed, so it is not allowed either.
+* `node-package-names.txt` (110 names) is made by `docker/list-node-packages.js`, run inside `skillverify/node:1` (the folders of
+  `/opt/sandbox/node_modules`, scoped packages as `@x/y`; hidden folders, `.bin` and folders without a `package.json` are
+  left out). `NODE_PACKAGES` is that list (fallback: the nine chosen packages, `NODE_CHOSEN_PACKAGES`); a sub-path such as `lodash/fp` or
+  `@x/y/z` counts as its package. `react` is not in it, so React stays unsupported.
+
+**Regenerate both files after every image rebuild** (commands in `docker/README.md`; the build scripts carry them as an optional step). **Project-local module names
+are never allowed:** `util`, `utils`, `app`, `config`, `tests`..., relative imports, `./helpers` and anything else that is not in
+the image keep the question not runnable, whatever the repo has in its folders. Tests check that none of those names is in
+a list, that each list has no duplicates or garbage lines, and (opt-in, real Docker) that every Python name imports.
+
+**Python packages** (pinned versions built and verified together; Python 3.12):
+
+| pip name | Version | Import names allowed |
+|---|---|---|
+| `requests` | 2.34.2 | `requests` |
+| `PyYAML` | 6.0.4 | `yaml` |
+| `Flask` | 3.1.3 | `flask` |
+| `Flask-Cors` | 6.0.5 | `flask_cors` |
+| `Flask-SocketIO` | 5.7.2 | `flask_socketio` |
+| `python-socketio` | 5.19.0 | `socketio` |
+| `FastAPI` | 0.168.0 | `fastapi` |
+| `pydantic` | 2.14.4 | `pydantic` |
+| `httpx` | 0.29.0 | `httpx` |
+| `SQLAlchemy` | 2.1.10 | `sqlalchemy` |
+| `pymongo` | 4.20.3 | `pymongo`, `bson`, `gridfs` |
+| `mongomock` | 4.3.0 | `mongomock` |
+| `numpy` | 2.5.5 | `numpy` |
+| `pandas` | 3.1.2 | `pandas` |
+| `scikit-learn` | 1.10.0 | `sklearn` |
+| `scipy` | 1.18.1 | `scipy` |
+| `matplotlib` | 3.11.2 | `matplotlib`, `mpl_toolkits`, `pylab` |
+| `pytest` | 9.2.0 | `pytest`, `_pytest` |
+| `beautifulsoup4` | 4.15.0 | `bs4` |
+| `python-dateutil` | 4.0.0 | `dateutil` |
+| `Jinja2` | 3.1.6 | `jinja2` |
+| `click` | 8.5.1 | `click` |
+| `tqdm` | 4.70.1 | `tqdm` |
+
+A Python import is allowed when its top-level module is in the standard library (`sys.stdlib_module_names`) or one of the
+import names above. Relative imports, project-local modules and every other package keep the question not runnable.
+
+A starter whose only problem is an empty function or method body (comment only, such as `# TODO: implement`) counts as
+runnable: for the check alone a copy gets a `pass` in each empty block (at most 5), and the imports rule is applied as
+above (`from util import *` still makes it not runnable). The runner still runs exactly what the student submits, so the
+untouched stub gives Python's normal `IndentationError`. No other language gets this repair.
+
+**Memory (measured in a real container, `--memory-swap` equal to `--memory`).** Importing `numpy`, `pandas`, `sklearn`,
+`matplotlib` and `scipy` together and fitting a small `LinearRegression` peaks at about 145 MB (it ran at 160 MB and was
+killed at 128 MB); building a small `DataFrame` peaks at about 44 MB. So the Python language has a 256 MB minimum
+(`max(SANDBOX_MEMORY_MB, 256)`). SQL uses the same image but keeps `SANDBOX_MEMORY_MB` (128 MB by default): it only needs
+`sqlite3`.
+
+**JavaScript packages** (CommonJS and ES modules both work):
+
+| npm package | Version |
+|---|---|
+| `lodash` | 4.18.1 |
+| `express` | 5.3.0 |
+| `axios` | 1.22.0 |
+| `uuid` | 14.0.3 |
+| `dayjs` | 1.11.23 |
+| `moment` | 2.31.0 |
+| `validator` | 13.15.35 |
+| `cors` | 2.8.6 |
+| `jsdom` | 31.2.0 |
+
+Packages sit in `/opt/sandbox/node_modules`. Node's ES module loader ignores `NODE_PATH`, so the container working directory
+is set to `/opt/sandbox` (`-w /opt/sandbox`); that makes `require("lodash")` and `import _ from "lodash"` (and sub-paths such
+as `lodash/fp`) both resolve (checked in a real container). The code still arrives on stdin only. A package import is
+allowed when its name (the part before the first `/`) is in `NODE_PACKAGES` or it is a Node built-in. Dynamic `import()`,
+relative imports, JSX, TypeScript syntax (type annotations, `interface`, `type`, `enum`, `as`) and everything else stay not
+runnable. React is not supported.
+
+**Browser code (jsdom).** Code that uses `document`, `window`, `navigator`, `localStorage`, `sessionStorage`,
+`HTMLElement`, `CustomEvent`, `new Event(...)` or `instanceof Node/Event` is now runnable. The API decides from the code
+text which of two CONSTANT commands to use: `node -` or `node -r /opt/sandbox/dom-prelude.cjs -` (never text built from
+student input). The prelude (`docker/dom-prelude.cjs`, baked into the image) creates one JSDOM instance and exposes `window`,
+`document`, `navigator`, `localStorage`, `sessionStorage`, `HTMLElement`, `Node`, `Event` and `CustomEvent` as globals. A
+function that does `document.createElement("article")`, sets `textContent` and appends children can be printed with
+`card.children[0].textContent`. `fetch`, XHR and the network do not work (no network). A class named `Node` (a linked
+list) does not switch the DOM on.
+
+**C and C++.** Both use `skillverify/gcc:1`, which adds `libsqlite3-dev`, `nlohmann-json3-dev`, `libboost-dev` (headers only),
+`zlib1g-dev` and `libssl-dev`. The compile step links `-lsqlite3 -lz -lssl -lcrypto -lm -lpthread` (harmless when unused);
+`nlohmann/json.hpp` and Boost headers need no flag. A local `#include "..."` still makes a question not runnable. An
+`#include <...>` is allowed when it is a standard C header, a POSIX header (a constant list in `api/runnable.py`), one
+of `sqlite3.h`, `zlib.h`, `zconf.h`, `openssl/...`, `nlohmann/...`, `boost/...`; for C++ also the standard C++ headers and
+`<bits/stdc++.h>`. Any other angle-bracket header (`curl/curl.h`, `gtest/gtest.h`, `SDL2/...`) and `<iostream>` in C
+make the question not runnable. Measured: a program that includes a few Boost headers and `nlohmann/json.hpp` compiles and
+runs in about 4.5 to 7 s in a fresh container and needs more than 320 MB (it failed at 256 and 320 MB, ran at 384 MB), so C++ has
+a 512 MB minimum; the same program with only Boost headers needs about 2.3 s. C keeps 256 MB. The compile deadline is still
+`RUN_TIMEOUT_SECONDS + COMPILE_EXTRA_SECONDS` (20 s by default).
+
+**Still not runnable:** React/JSX, TypeScript, local project modules and files, any package or header not listed above,
+Java libraries (only the JDK), and anything that needs the network or a database server.
+
+**Hosted runners.** A future hosted runner (Judge0, E2B) will need equivalent templates, built from the same
+Dockerfiles and lists in `docker/`. Nothing is built for them now.
+
+### SQL questions and the sample database
+
+A SQL question only makes sense against tables that have data in them, so every runnable SQL question ships with its own
+small invented **sample database**. When the student presses Run the sandbox builds a throwaway SQLite database inside the
+container, loads the sample tables, runs the student's query and the browser shows the result rows as a table. Nothing
+about a run is stored.
+
+**Decisions (made, not open):**
+1. **SQLite only**, for every SQL question, even when the candidate's repo used MySQL or Postgres. A question whose SQL
+   needs something SQLite lacks simply gets no sample database and stays "reviewed from your code": it is never dropped for
+   that reason.
+2. The sample database is made by its own step in `api/` (`api/sampledb.py`, called from `api/questions.py`) after a
+   question is accepted. The locked question writer (`skillverify_questions/`) is not edited. The hook sits after
+   `service.write_all` (and after `service.replace_one` for a replacement), because the writer's per-question function is
+   frozen.
+3. The student sees the tables (names, columns with types, up to 5 rows each) next to the question.
+4. **The sample data is server-side only.** The setup SQL is stored with the question and copied into the assessment
+   snapshot; no route ever returns it. The browser never sends setup SQL: the API builds the run input itself.
+5. The Python image (`SANDBOX_IMAGE_PYTHON`, which has `sqlite3`) is used, with its own 128 MB memory limit: no new image, no new dependency.
+
+**The question field.** `sample_database: {"tables": [{"name", "columns": [{"name", "type"}], "preview_rows": [[...]]}],
+"setup_sql": "..."}`. `setup_sql` is the single source of truth; `tables` is DERIVED from it when it is validated
+(`PRAGMA table_info` and the first 5 rows of every table of an in-memory database), never trusted from the model. The
+recruiter routes (`GET .../questions`, `POST .../questions/replace`) return `sample_database: {"tables": [...]}` only;
+`setup_sql` is stored and sent to the sandbox, nothing else. An edit of the question text does not regenerate it.
+
+**Validation (`sampledb.validate_setup_sql`, in the API process).** The setup runs on an in-memory SQLite database under an
+authorizer that allows only `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `INSERT` and reads (`SELECT`, functions,
+`WITH`, transactions) and refuses everything else: `ATTACH`, `DETACH`, any `PRAGMA`, `DROP`, `DELETE`, `UPDATE`, `ALTER`,
+`load_extension`, triggers, virtual tables, temp objects. A progress handler (a wall-clock limit of 3 s and a step budget)
+stops anything slow, the database is limited to about 4 MB, and a string or blob to 200 000 bytes. Limits, all settings
+above: at most 6 tables (views count), 200 rows per table, 60 000 characters of setup SQL, 40 columns per table; at least one
+table with at least one row. A failure is a short reason string. Table and column names are plain text (the web
+escapes them; a table named `x"><b>` is shown as that text).
+
+**Making it (`sampledb.create`).** After a SQL question is accepted the question run asks the model for `setup_sql`
+through the same provider chain as the question writer (Groq first, then the Gemini chain, with the same handover on rate
+limits; one more call per SQL question). The prompt carries the question, its starter SQL and the reference notes, never
+file text from the repo; it asks for only the tables the query needs, roughly 8 to 30 invented rows per table and plain
+SQLite. The answer is validated; the question's own starter SQL (when it has any) must also run against the data.
+On failure the model is asked once more with the reason; after that the question simply has no `sample_database` and is not
+runnable. If the model cannot be reached (rate limited in every provider, no key) or the run is nearly out of time, the step
+stops and the remaining SQL questions stay without one; the analysis is never failed and a question is never dropped for it.
+A saved question set that already has the data is served as it is (cached sets included).
+
+**Student routes.** `GET /api/student/{token}` adds `sample_tables` (the derived `tables`, never `setup_sql`) to a question
+that has a sample database; other questions have no such key. `can_run` for a SQL question is true when the sandbox can run
+the Python image AND the question has a sample database (no Python rule is applied to the starter, which may be empty or
+only a comment). Creating an assessment copies `sample_database` into the snapshot, so later changes to the analysis cannot
+break an issued link. The run route loads the setup from the stored question; anything the browser sends besides
+`question_id` and `code` is ignored.
+
+**The run input and the program.** `Runner.run("sql", text)` receives ONE JSON object on stdin,
+`{"setup": "<setup_sql>", "query": "<the student's SQL>"}`, built by the API. **A future hosted runner must receive exactly
+the same `{setup, query}` input.** The container command is a constant `python -c <program>` (`runner.SQL_PROGRAM`; the
+student's text is never part of it), run with the Python flags (`--network none`, read-only, all capabilities dropped,
+64 processes, user 65534, the same memory, CPU and deadline) plus `-e SQL_MAX_ROWS` and `-e SQL_MAX_CHARS` from the settings.
+The program:
+1. creates `sqlite3.connect(":memory:")` and installs an authorizer that refuses `ATTACH`, `DETACH`, `load_extension`,
+   virtual tables, triggers and every `PRAGMA` except the read-only table listings (`table_info`, `table_xinfo`,
+   `table_list`, `index_list`, `index_info`, `index_xinfo`, `foreign_key_list`); `VACUUM` is refused too;
+2. runs `setup` with `executescript`, then splits the student's text into statements with `sqlite3.complete_statement`
+   (never a naive split on `;`), runs them in order and keeps the **last statement that returns rows** as the result;
+3. prints one JSON line `{"columns", "rows", "rows_total", "truncated", "changes"}` (`columns` is `null` when no statement
+   returned rows; `changes` counts the rows an `INSERT`/`UPDATE`/`DELETE` changed) or, on an SQL error, the SQLite message
+   on stderr with exit code 1;
+4. caps rows at `SANDBOX_MAX_SQL_ROWS`, each cell at 200 characters (a BLOB becomes `<N bytes>`, a NaN or an integer
+   beyond 2^53 becomes text), and shortens the rows until the whole line fits `RUN_MAX_OUTPUT_CHARS`.
+
+**`query_only` is not used.** `PRAGMA query_only` also forbids `CREATE TEMP TABLE`, which a student may want, so it is left
+off: the database is a throwaway that lives for one run only, so changing the sample tables hurts nobody. A runaway query
+(an infinite recursive CTE) ends at the usual deadline kill (`status: "timeout"`); a SQLite progress handler is the second
+guard (about 2 billion steps, far beyond the deadline) and a heap limit of 64 MB, a page limit and a 1 MB value limit
+bound memory.
+
+**The response.** The usual `status`, `stdout`, `stderr`, `exit_code`, `seconds`, `truncated` and `phase`, plus
+`result_table`: the parsed JSON line above when the last row-returning statement had columns, else `null`. A statement
+that returns no rows answers `status: "ok"`, `result_table: null` and a one-line `stdout` (`OK. 3 rows changed.`, `OK. 1 row
+changed.` or `OK.`). An empty `SELECT` answers `ok` with the columns and zero rows. A SQL error is `status: "error"`
+with the SQLite message in `stderr` and `exit_code` 1. Runs share the per-assessment gap and total caps, the concurrency
+limit and the `docker kill` + `docker rm -f` clean-up with every other language. `GET /api/health` lists `sql` under
+`sandbox.languages` (true when the Python image is present).
+
+**Known limits.** SQLite syntax only (no `ILIKE`, no `NOW()`, no window frames beyond SQLite's). Only the tables in the
+sample database exist. The sample data is invented by a model: the recruiter can read the tables on the review screen but
+cannot edit them in this step. A question whose starter SQL does not run against its sample data (for example a fix question
+whose starter has a syntax error) ends without a sample database and stays "reviewed from your code".
 
 ### Security note
 
@@ -905,7 +1146,8 @@ machine or a managed sandbox behind the same `Runner` interface.**
 ### Real-Docker walkthrough (opt-in, local only)
 
 `SKILLVERIFY_DOCKER_TESTS=1 python -m pytest tests/test_api_docker_real.py -s` runs the real `DockerRunner` against real
-containers (for Python, Node, C, C++ and Java: hello world, runtime error or crash, compile error, an endless loop, endless
+containers (for SQL: a select, a join, an aggregate, an error, an empty result, an insert then a select, 500 rows cut to 200,
+an infinite recursive query, `ATTACH`, `load_extension`, hostile text; for Python, Node, C, C++ and Java: hello world, runtime error or crash, compile error, an endless loop, endless
 output, a network attempt, a write outside `/tmp`, a memory bomb, a process or thread bomb, hostile text in the code, an
 indented Python excerpt, Java class-name cases) and prints a result table with first and second hello-world times. It is skipped by default, pulls nothing and calls no
 network service.

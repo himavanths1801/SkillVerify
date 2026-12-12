@@ -38,17 +38,17 @@ def test_the_python_command_has_every_isolation_flag_and_nothing_extra():
     name = value_after(args, "--name")
     assert NAME.fullmatch(name)
     assert args == ["docker", "run", "--rm", "-i", "--name", name, "--pull", "never", "--network", "none",
-                    "--memory", "128m", "--memory-swap", "128m", "--cpus", "0.5", "--pids-limit", "64", "--read-only",
+                    "--memory", "256m", "--memory-swap", "256m", "--cpus", "0.5", "--pids-limit", "64", "--read-only",
                     "--tmpfs", "/tmp:rw,size=16m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                     "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONUNBUFFERED=1",
-                    "--ulimit", "nofile=64:64", "python:3.12-alpine", "python", "-"]
+                    "--ulimit", "nofile=64:64", "skillverify/python:1", "python", "-"]
 
 
 def test_the_node_command_uses_the_node_image_and_reads_the_program_from_stdin():
     docker, executor = make()
     docker.run("javascript", "console.log(1)")
     args = executor.started[0]
-    assert args[-3:] == ["node:22-alpine", "node", "-"] and value_after(args, "--network") == "none"
+    assert args[-5:] == ["-w", "/opt/sandbox", "skillverify/node:1", "node", "-"] and value_after(args, "--network") == "none"
 
 
 def test_no_mounts_no_ports_no_host_environment_and_the_code_is_never_in_the_arguments():
@@ -111,11 +111,11 @@ def test_a_language_can_set_its_own_memory_in_the_table(monkeypatch):
 def test_the_language_table_has_the_fields_a_later_step_needs():
     for name, spec in LANGUAGES.items():
         assert set(spec) == {"name", "image_setting", "default_image", "command", "memory_mb", "min_memory_mb", "pids",
-                             "tmpfs", "extra_env", "compiled", "dedent", "check"}, name
+                             "tmpfs", "extra_env", "compiled", "dedent", "config_env", "table", "workdir", "dom_command", "check"}, name
         assert isinstance(spec["command"], list) and spec["compiled"] is (name in ("c", "cpp", "java"))
-    assert set(LANGUAGES) == {"python", "javascript", "c", "cpp", "java"}
-    assert runner.IMAGES == {"SANDBOX_IMAGE_PYTHON": "python:3.12-alpine", "SANDBOX_IMAGE_NODE": "node:22-alpine",
-                             "SANDBOX_IMAGE_GCC": "gcc:14", "SANDBOX_IMAGE_JAVA": "eclipse-temurin:21-jdk-alpine"}
+    assert set(LANGUAGES) == {"python", "javascript", "c", "cpp", "java", "sql"}
+    assert runner.IMAGES == {"SANDBOX_IMAGE_PYTHON": "skillverify/python:1", "SANDBOX_IMAGE_NODE": "skillverify/node:1",
+                             "SANDBOX_IMAGE_GCC": "skillverify/gcc:1", "SANDBOX_IMAGE_JAVA": "eclipse-temurin:21-jdk-alpine"}
 
 
 # --------------------------------------------------------------------------
@@ -312,10 +312,10 @@ def test_everything_present_is_available_and_reported_per_language(run_clock):
     found = docker.availability()
     assert found.available and found.reason is None and found.languages == ALL_TRUE
     assert found.health() == {"enabled": True, "available": True, "languages": ALL_TRUE, "reason": None}
-    assert ["docker", "image", "inspect", "--format", "{{.Id}}", "python:3.12-alpine"] in executor.quick_calls
-    assert ["docker", "image", "inspect", "--format", "{{.Id}}", "node:22-alpine"] in executor.quick_calls
+    assert ["docker", "image", "inspect", "--format", "{{.Id}}", "skillverify/python:1"] in executor.quick_calls
+    assert ["docker", "image", "inspect", "--format", "{{.Id}}", "skillverify/node:1"] in executor.quick_calls
     inspected = [call[-1] for call in executor.quick_calls if call[:3] == ["docker", "image", "inspect"]]
-    assert sorted(inspected) == ["eclipse-temurin:21-jdk-alpine", "gcc:14", "node:22-alpine", "python:3.12-alpine"]  # gcc once
+    assert sorted(inspected) == ["eclipse-temurin:21-jdk-alpine", "skillverify/gcc:1", "skillverify/node:1", "skillverify/python:1"]  # gcc once
 
 
 def test_docker_not_running(run_clock):
@@ -336,7 +336,7 @@ def test_docker_missing_entirely_looks_the_same(run_clock):
 
 
 def test_one_missing_image_is_reported_for_that_language_only(run_clock):
-    docker, _ = make(answers={"docker version": (0, "27"), "docker image inspect --format {{.Id}} node:22-alpine": (1, "")})
+    docker, _ = make(answers={"docker version": (0, "27"), "docker image inspect --format {{.Id}} skillverify/node:1": (1, "")})
     found = docker.availability()
     assert found.available and found.reason == "image_missing"
     assert found.languages == {**ALL_TRUE, "javascript": False}
@@ -439,8 +439,10 @@ def test_cleanup_failures_are_one_plain_log_line_and_never_raise(caplog, run_clo
 # --------------------------------------------------------------------------
 DEFAULTS = {"enabled": True, "memory_mb": 128, "cpus": 0.5, "timeout_seconds": 10, "max_output_chars": 20000,
             "max_concurrent": 2, "min_gap_seconds": 2, "max_per_assessment": 60, "compile_extra_seconds": 10,
-            "images": {"SANDBOX_IMAGE_PYTHON": "python:3.12-alpine", "SANDBOX_IMAGE_NODE": "node:22-alpine",
-                       "SANDBOX_IMAGE_GCC": "gcc:14", "SANDBOX_IMAGE_JAVA": "eclipse-temurin:21-jdk-alpine"}}
+            "max_sql_rows": 200, "sample_max_tables": 6, "sample_max_rows": 200, "sample_max_chars": 60000,
+            "sample_max_columns": 40,
+            "images": {"SANDBOX_IMAGE_PYTHON": "skillverify/python:1", "SANDBOX_IMAGE_NODE": "skillverify/node:1",
+                       "SANDBOX_IMAGE_GCC": "skillverify/gcc:1", "SANDBOX_IMAGE_JAVA": "eclipse-temurin:21-jdk-alpine"}}
 
 
 def test_the_sandbox_settings_have_the_documented_defaults():
@@ -453,10 +455,14 @@ def test_valid_values_are_used():
                                     "RUN_TIMEOUT_SECONDS": "30", "RUN_MAX_OUTPUT_CHARS": "1000",
                                     "SANDBOX_MAX_CONCURRENT": "8", "RUN_MIN_GAP_SECONDS": "0",
                                     "RUN_MAX_PER_ASSESSMENT": "500", "COMPILE_EXTRA_SECONDS": "0",
+                                    "SANDBOX_MAX_SQL_ROWS": "1000", "SAMPLE_MAX_TABLES": "12", "SAMPLE_MAX_ROWS": "1000",
+                                    "SAMPLE_MAX_CHARS": "200000", "SAMPLE_MAX_COLUMNS": "100",
                                     "SANDBOX_IMAGE_PYTHON": "reg.io/team/py:1.2_x-y", "SANDBOX_IMAGE_NODE": "node",
                                     "SANDBOX_IMAGE_GCC": "gcc:13", "SANDBOX_IMAGE_JAVA": "temurin"}, runner.IMAGES)
     assert loaded == {"enabled": False, "memory_mb": 512, "cpus": 0.25, "timeout_seconds": 30, "max_output_chars": 1000,
                       "max_concurrent": 8, "min_gap_seconds": 0, "max_per_assessment": 500, "compile_extra_seconds": 0,
+                      "max_sql_rows": 1000, "sample_max_tables": 12, "sample_max_rows": 1000, "sample_max_chars": 200000,
+                      "sample_max_columns": 100,
                       "images": {"SANDBOX_IMAGE_PYTHON": "reg.io/team/py:1.2_x-y", "SANDBOX_IMAGE_NODE": "node",
                                  "SANDBOX_IMAGE_GCC": "gcc:13", "SANDBOX_IMAGE_JAVA": "temurin"}}
 
@@ -470,6 +476,11 @@ def test_valid_values_are_used():
     ("RUN_MIN_GAP_SECONDS", "min_gap_seconds", ["-1", "31", "soon"]),
     ("RUN_MAX_PER_ASSESSMENT", "max_per_assessment", ["4", "501", "many"]),
     ("COMPILE_EXTRA_SECONDS", "compile_extra_seconds", ["-1", "31", "lots"]),
+    ("SANDBOX_MAX_SQL_ROWS", "max_sql_rows", ["9", "1001", "many"]),
+    ("SAMPLE_MAX_TABLES", "sample_max_tables", ["0", "13", "x"]),
+    ("SAMPLE_MAX_ROWS", "sample_max_rows", ["-1", "1001", "x"]),
+    ("SAMPLE_MAX_CHARS", "sample_max_chars", ["999", "200001", "x"]),
+    ("SAMPLE_MAX_COLUMNS", "sample_max_columns", ["-1", "101", "x"]),
 ])
 def test_a_bad_value_is_the_default_with_one_log_line_that_never_shows_the_value(variable, key, bad, caplog):
     for text in bad:
@@ -490,7 +501,7 @@ def test_a_bad_compiler_image_name_falls_back_to_its_default(variable, caplog):
 @pytest.mark.parametrize("name", ["Python:3.12", "py thon", "img;rm", "$(x)", "a\\b", "img@sha256:abc", "ünï"])
 def test_a_bad_image_name_falls_back_to_the_default(name, caplog):
     loaded = settings.load_sandbox({"SANDBOX_IMAGE_PYTHON": name}, runner.IMAGES)
-    assert loaded["images"]["SANDBOX_IMAGE_PYTHON"] == "python:3.12-alpine"
+    assert loaded["images"]["SANDBOX_IMAGE_PYTHON"] == "skillverify/python:1"
     assert len(caplog.records) == 1 and name not in caplog.text
 
 
