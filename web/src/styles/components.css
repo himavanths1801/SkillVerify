@@ -198,3 +198,20 @@
 @media (prefers-reduced-motion: reduce) {
   .sv-timer__dot { animation: none; }
 }
+
+/* --- the sample database of a SQL question: "Tables you can query" (student) and the recruiter's read-only copy.
+   Only tokens that both themes define, so each theme keeps its own colours. */
+.sample { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sample__toggle { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; padding: 4px 2px; background: none; border: 0; color: var(--text-2); font-family: var(--font-ui); cursor: pointer; text-align: left; }
+.sample__toggle:hover { color: var(--accent); }
+.sample__body { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.sample-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 14px; background: var(--fill); color: var(--on-fill); border-radius: var(--radius-control); border-left: 3px solid var(--accent); }
+.sample-card__name { margin: 0; font-size: 16px; font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+.sample-card__cols { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--on-fill); }
+.sample-col__type { color: var(--text-2); }
+.sample-card__note { margin: 0; color: var(--text-2); }
+.sample-scroll { overflow-x: auto; border-radius: var(--radius-control); background: var(--surface); }
+.sample-grid { border-collapse: collapse; min-width: 100%; font-size: 14px; color: var(--text); }
+.sample-grid th, .sample-grid td { padding: 5px 10px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--divider); }
+.sample-grid th { background: var(--accent-wash); color: var(--text); font-weight: 500; }
+.sample-null { color: var(--text-2); font-style: italic; }

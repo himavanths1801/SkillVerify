@@ -1,6 +1,7 @@
 // The assessment and student-session API (docs/API.md, "Assessments and student sessions").
 import { call } from "./client";
 import type { ApiResult } from "./client";
+import type { SampleTable } from "./types";
 
 export type AssessmentCreated = {
   assessment_id: string;
@@ -31,7 +32,12 @@ export type StudentQuestion = {
   /** The student's latest saved code (the starter code until the first save). */
   code: string;
   can_run: boolean;
+  /** SQL questions with a sample database: the tables to show (names, columns, up to 5 rows each). */
+  sample_tables?: SampleTable[];
 };
+
+/** The rows of a SQL run. `columns` is null when no statement returned rows. */
+export type ResultTable = { columns: string[] | null; rows: unknown[][]; rows_total: number; truncated: boolean; changes: number | null };
 
 type Head = { first_name: string | null; job_title: string | null; question_count: number; time_limit_minutes: number };
 export type StudentNotStarted = Head & { state: "not_started" };
@@ -41,7 +47,7 @@ export type StudentView = StudentNotStarted | StudentRunning | StudentSubmitted;
 
 /** What `POST .../run` answers (docs/API.md, "Code runner"). Nothing about a run is stored on the server. */
 export type RunResponse =
-  | { status: "ok" | "error" | "timeout"; stdout: string; stderr: string; exit_code: number | null; seconds: number; truncated: boolean; phase?: "compile" | "run" }
+  | { status: "ok" | "error" | "timeout"; stdout: string; stderr: string; exit_code: number | null; seconds: number; truncated: boolean; phase?: "compile" | "run"; result_table?: ResultTable | null }
   | { status: "busy" }
   | { status: "wait"; retry_after_seconds: number }
   | { status: "limit" }

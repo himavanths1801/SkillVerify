@@ -3,6 +3,7 @@ import type { ChangeEvent, KeyboardEvent } from "react";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
 import { Icon } from "../components/Icon";
+import { SampleTables } from "../components/SampleTables";
 import { CodeBlock } from "./CodeBlock";
 import { COUNTER_FROM, MAX_QUESTION_CHARS, kindLabel, normalise } from "./format";
 import { RichText } from "./RichText";
@@ -127,6 +128,10 @@ export function QuestionCard({ item, number, draft, focus, onEdit, onDraft, onDo
       {question.starter_code.trim() !== "" ? <CodeBlock code={question.starter_code} language={question.language} collapsible /> : null}
 
       <Why item={item} />
+
+      {question.sample_database?.tables.length ? (
+        <SampleTables title="Sample data the student will query" tables={question.sample_database.tables} className="sample--recruiter" />
+      ) : null}
 
       <div className="qcard__buttons">
         <button type="button" className="text-btn qcard__drop t-body" onClick={onDrop}>Drop question</button>

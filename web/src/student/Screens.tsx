@@ -62,7 +62,7 @@ const RULES = [
   "There is one timer for the whole session. It starts when you press Start.",
   "You can move between questions in any order.",
   "Your code is saved as you type.",
-  "You can run Python, JavaScript, C, C++ and Java. Other questions are reviewed from your code.",
+  "You can run Python, JavaScript, C, C++, Java and SQL. Other questions are reviewed from your code.",
 ];
 
 type StartProps = {

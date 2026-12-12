@@ -129,6 +129,9 @@ export type ScoreResult = {
 
 export type QuestionKind = "write_code" | "fix_code";
 
+/** One table of a SQL question's sample database (derived on the server; the setup SQL never leaves it). */
+export type SampleTable = { name: string; columns: { name: string; type: string }[]; preview_rows: unknown[][] };
+
 export type Question = {
   id: string;
   kind: QuestionKind;
@@ -138,6 +141,8 @@ export type Question = {
   /** Recruiter-only. The review screen never shows it. */
   reference_notes: string;
   failing_example?: { input: string; expected: string; actual: string };
+  /** SQL questions only: the invented tables the student will query (read-only on the review screen). */
+  sample_database?: { tables: SampleTable[] };
   /** Recruiter-only. */
   why: {
     repo: string;

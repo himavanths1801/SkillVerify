@@ -138,6 +138,12 @@
 .output__note { margin: 0; color: var(--text-2); display: flex; align-items: center; gap: 10px; }
 .output__text { margin: 0; white-space: pre-wrap; overflow-x: auto; color: var(--text); }
 .output__quiet { margin: 0; color: var(--text-2); }
+.output__scroll { overflow: auto; max-height: 360px; border-radius: var(--radius-control); background: var(--surface); }
+.output__grid { border-collapse: collapse; min-width: 100%; font-size: 14px; color: var(--text); }
+.output__grid th, .output__grid td { padding: 6px 12px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--divider); }
+.output__grid th { position: sticky; top: 0; background: var(--fill); font-weight: 500; }
+.output__rows { margin: 0; }
+.work-tables { margin-top: 24px; }
 .output--error { background: var(--err-wash); border: 1px solid var(--err-accent); }
 .output--error .output__text, .output--error .output__note, .output--error .output__label { color: var(--err-text); }
 

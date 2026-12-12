@@ -1,5 +1,9 @@
-/** What one run printed. `error` also covers a run that was stopped for taking too long. */
-export type Ran = { kind: "ok" | "error"; stdout: string; stderr: string; seconds: number; truncated: boolean; compile?: boolean };
+import { Cell } from "../components/SampleTables";
+import type { ResultTable } from "../api/assessments";
+
+/** What one run printed. `error` also covers a run that was stopped for taking too long. `table`: the rows of a SQL query. */
+export type Ran = { kind: "ok" | "error"; stdout: string; stderr: string; seconds: number; truncated: boolean; compile?: boolean;
+                    table?: ResultTable | null };
 
 export type RunState =
   | { phase: "idle" }
@@ -34,17 +38,41 @@ function capped(text: string): { text: string; cut: boolean } {
   return text.length > MAX_OUTPUT_CHARS ? { text: text.slice(0, MAX_OUTPUT_CHARS), cut: true } : { text, cut: false };
 }
 
+/** "0 rows", "1 row", "12 rows", or "Showing the first 200 of 500 rows." */
+export function rowsNote(table: ResultTable): string {
+  if (table.truncated) return `Showing the first ${table.rows.length} of ${table.rows_total} rows.`;
+  return `${table.rows_total} ${table.rows_total === 1 ? "row" : "rows"}`;
+}
+
+function Grid({ table }: { table: ResultTable }) {
+  const columns = table.columns ?? [];
+  return (
+    <>
+      <div className="output__scroll" tabIndex={0} role="region" aria-label="Query result">
+        <table className="output__grid t-code">
+          <thead><tr>{columns.map((name, i) => <th key={i} scope="col">{name}</th>)}</tr></thead>
+          <tbody>
+            {table.rows.map((row, r) => <tr key={r}>{columns.map((_, c) => <td key={c}><Cell value={row[c]} /></td>)}</tr>)}
+          </tbody>
+        </table>
+      </div>
+      <p className="t-caption output__quiet output__rows">{rowsNote(table)}</p>
+    </>
+  );
+}
+
 function Result({ ran }: { ran: Ran }) {
   const out = capped(ran.stdout);
   const err = capped(ran.stderr);
   const cut = ran.truncated || out.cut || err.cut;
   return (
     <>
+      {ran.table ? <Grid table={ran.table} /> : null}
       {out.text ? <pre className="output__text t-code">{out.text}</pre> : null}
       {err.text ? <pre className={`output__text output__stderr t-code${ran.kind === "ok" ? " output__quiet" : ""}`}>{err.text}</pre> : null}
       {ran.kind === "ok" ? (
         <>
-          {!out.text && !err.text ? <p className="t-body output__note">{NOTHING_PRINTED}</p> : null}
+          {!out.text && !err.text && !ran.table ? <p className="t-body output__note">{NOTHING_PRINTED}</p> : null}
           <p className="t-caption output__quiet">{ranIn(ran.seconds)}</p>
         </>
       ) : <p className="t-body output__note">{ran.compile ? COMPILE_FAILED : RUN_FAILED}</p>}

@@ -181,7 +181,7 @@ describe("S1 start", () => {
       "There is one timer for the whole session. It starts when you press Start.",
       "You can move between questions in any order.",
       "Your code is saved as you type.",
-      "You can run Python, JavaScript, C, C++ and Java. Other questions are reviewed from your code.",
+      "You can run Python, JavaScript, C, C++, Java and SQL. Other questions are reviewed from your code.",
     ]);
     expect(screen.getByText("SkillVerify")).toBeInTheDocument();
     expect(screen.queryByRole("banner")).toBeNull();
@@ -532,6 +532,162 @@ describe("S2 output panel", () => {
     }
     expect(labels).toEqual(["C", "C++", "Java"]);
     expect(api.count("POST", "/run")).toBe(3);
+  });
+
+  // ---- SQL: the tables next to the question and the result grid ---------------------------------------------------
+  const TABLES = [
+    { name: "customers", columns: [{ name: "id", type: "INTEGER" }, { name: "name", type: "TEXT" }, { name: "city", type: "" }],
+      preview_rows: [[1, "Asha", "Pune"], [2, "Ben", null], [3, "Chen", "Lima"]] },
+    { name: "orders", columns: [{ name: "id", type: "INTEGER" }, { name: "total", type: "REAL" }], preview_rows: [[1, 25.5], [2, 10]] },
+  ];
+  const sqlQuestions = (over: Record<string, unknown> = {}) => [
+    q(1), q(2, { can_run: true, sample_tables: TABLES, ...over }), q(3),
+  ];
+  const sqlOpen = (reply: Reply = result({ result_table: { columns: ["id"], rows: [[1]], rows_total: 1, truncated: false, changes: null } })) =>
+    open({ get: () => ok(running({}, sqlQuestions())), run: () => reply });
+  const grid = () => document.querySelector(".output__grid")!;
+  const cellsOf = (row: number) => [...grid().querySelectorAll("tbody tr")[row].querySelectorAll("td")].map((td) => td.textContent);
+
+  it("the tables section sits under the question text, open by default, one card per table with columns, rows and the note", async () => {
+    await sqlOpen();
+    fireEvent.click(chip(2));
+    const section = screen.getByRole("region", { name: "Tables you can query" });
+    expect(section.closest(".work-question")).not.toBeNull();
+    expect(within(section).getByRole("button", { name: /Tables you can query/ })).toHaveAttribute("aria-expanded", "true");
+    const cards = within(section).getAllByRole("region", { name: /^Table / });
+    expect(cards.map((c) => c.querySelector(".sample-card__name")!.textContent)).toEqual(["customers", "orders"]);
+    expect(cards[0].querySelector(".sample-card__cols")!.textContent).toBe("id INTEGERname TEXTcity");
+    expect([...cards[0].querySelectorAll("thead th")].map((th) => th.textContent)).toEqual(["id", "name", "city"]);
+    expect([...cards[0].querySelectorAll("tbody tr")[1].querySelectorAll("td")].map((td) => td.textContent)).toEqual(["2", "Ben", "NULL"]);
+    expect(cards[0].querySelector(".sample-null")!.textContent).toBe("NULL");
+    expect(within(cards[1]).getByText("Showing the first 5 rows.")).toBeInTheDocument();
+    expect(within(cards[1]).getByText("25.5")).toBeInTheDocument();
+  });
+
+  it("the tables section collapses and opens again, and a question without tables has none", async () => {
+    await sqlOpen();
+    expect(screen.queryByRole("region", { name: "Tables you can query" })).toBeNull(); // question 1 has none
+    fireEvent.click(chip(2));
+    const toggle = screen.getByRole("button", { name: /Tables you can query/ });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("customers")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByText("customers")).toBeInTheDocument();
+    fireEvent.click(chip(3));
+    expect(screen.queryByRole("region", { name: "Tables you can query" })).toBeNull();
+  });
+
+  it("table and column names and cells that look like HTML are shown as text", async () => {
+    const tables = [{ name: 'x"><b>bold</b>', columns: [{ name: "<i>a</i>", type: "TEXT" }], preview_rows: [["<img src=x onerror=alert(1)>"]] }];
+    await open({ get: () => ok(running({}, sqlQuestions({ sample_tables: tables }))) });
+    fireEvent.click(chip(2));
+    const section = screen.getByRole("region", { name: "Tables you can query" });
+    expect(section.querySelector("b, i, img")).toBeNull();
+    expect(section.textContent).toContain('x"><b>bold</b>');
+    expect(section.textContent).toContain("<img src=x onerror=alert(1)>");
+  });
+
+  it("a SQL result is a grid with headers, rows, dimmed NULL, the row count and the time", async () => {
+    await sqlOpen(result({ result_table: { columns: ["id", "name"], rows: [[1, "Asha"], [2, null]], rows_total: 2, truncated: false, changes: null } }));
+    fireEvent.click(chip(2));
+    await press();
+    expect([...grid().querySelectorAll("th")].map((th) => th.textContent)).toEqual(["id", "name"]);
+    expect(cellsOf(0)).toEqual(["1", "Asha"]);
+    expect(cellsOf(1)).toEqual(["2", "NULL"]);
+    expect(grid().querySelector(".sample-null")!.textContent).toBe("NULL");
+    expect(screen.getByText("2 rows")).toBeInTheDocument();
+    expect(screen.getByText(/^Ran in /)).toBeInTheDocument();
+    expect(screen.queryByText("The code ran and printed nothing.")).toBeNull();
+    expect(red()).toBe(false);
+    expect(screen.getByRole("region", { name: "Query result" })).toHaveAttribute("tabindex", "0");
+  });
+
+  it("one row says 1 row, an empty result says 0 rows, and a cut result says how many were shown", async () => {
+    const one = { columns: ["n"], rows: [[7]], rows_total: 1, truncated: false, changes: null };
+    await sqlOpen(result({ result_table: one }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(screen.getByText("1 row")).toBeInTheDocument();
+    cleanup();
+    await sqlOpen(result({ result_table: { ...one, rows: [], rows_total: 0 } }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(screen.getByText("0 rows")).toBeInTheDocument();
+    expect([...grid().querySelectorAll("th")].map((th) => th.textContent)).toEqual(["n"]);
+    expect(grid().querySelectorAll("tbody tr")).toHaveLength(0);
+    cleanup();
+    await sqlOpen(result({ result_table: { ...one, rows: [[1], [2]], rows_total: 500, truncated: true } }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(screen.getByText("Showing the first 2 of 500 rows.")).toBeInTheDocument();
+    expect(screen.queryByText("500 rows")).toBeNull();
+  });
+
+  it("HTML-looking cells and headers in a result are text", async () => {
+    await sqlOpen(result({ result_table: { columns: ["<b>h</b>"], rows: [["<script>alert(1)</script>"], ["<u>x</u>"]], rows_total: 2, truncated: false, changes: null } }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(grid().querySelector("script, u, b")).toBeNull();
+    expect(grid().textContent).toContain("<script>alert(1)</script>");
+    expect(grid().querySelector("th")!.textContent).toBe("<b>h</b>");
+  });
+
+  it("a statement without rows shows its one-line message and no grid", async () => {
+    await sqlOpen(result({ stdout: "OK. 3 rows changed.", result_table: null }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(shown()).toBe("OK. 3 rows changed.");
+    expect(document.querySelector(".output__grid")).toBeNull();
+    expect(red()).toBe(false);
+  });
+
+  it("a SQL error uses the light red error state with the SQLite message; a timeout and a busy runner use the usual notes", async () => {
+    await sqlOpen(result({ status: "error", stderr: 'near "SELEC": syntax error\n', exit_code: 1, result_table: null }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(red()).toBe(true);
+    expect(shown()).toBe('near "SELEC": syntax error\n');
+    expect(screen.getByText(RUN_FAILED)).toBeInTheDocument();
+    expect(document.querySelector(".output__grid")).toBeNull();
+    cleanup();
+    await sqlOpen(result({ status: "timeout", stderr: "The run took longer than 10 seconds and was stopped.", exit_code: null, result_table: null }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(red()).toBe(true);
+    cleanup();
+    await sqlOpen(ok({ status: "busy" }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(screen.getByText(BUSY)).toBeInTheDocument();
+  });
+
+  it("an empty SQL submission answers with the short error", async () => {
+    await sqlOpen(result({ status: "error", stderr: "There is no SQL to run.", exit_code: null, result_table: null }));
+    fireEvent.click(chip(2));
+    await press();
+    expect(shown()).toBe("There is no SQL to run.");
+    expect(red()).toBe(true);
+  });
+
+  it("Run works for the SQL question like for the others, and the editor stays a plain textarea", async () => {
+    const api = await sqlOpen();
+    fireEvent.click(chip(2));
+    expect(run()).toBeEnabled();
+    expect(document.querySelector(".work-editor__lang")!.textContent).toBe("SQL");
+    expect(area(2).tagName).toBe("TEXTAREA");
+    typeIn("SELECT 1", 2);
+    fireEvent.keyDown(area(2), { key: "Enter", ctrlKey: true });
+    await flush();
+    expect(api.count("POST", "/run")).toBe(1);
+    expect(api.calls.find((c) => c.path.endsWith("/run"))!.body).toEqual({ question_id: "q_2", code: "SELECT 1" });
+  });
+
+  it("a non-SQL run is unchanged: no grid, the same sentences", async () => {
+    await open(runnable({ run: () => result({ stdout: "hi\n" }) }));
+    await press();
+    expect(shown()).toBe("hi\n");
+    expect(document.querySelector(".output__grid")).toBeNull();
   });
 
   it("a timeout is shown like an error, with the message from the server", async () => {

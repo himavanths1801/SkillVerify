@@ -384,6 +384,44 @@ describe("states of the screen", () => {
 });
 
 // =============================================================================================================
+describe("the sample data card", () => {
+  const TABLES = [{ name: 'orders"><b>', columns: [{ name: "id", type: "INTEGER" }, { name: "total", type: "REAL" }],
+                    preview_rows: [[1, 25.5], [2, null]] }];
+  const withData = () => done({ ...F.RUN_OK, questions: [F.qFix, F.qWrite, { ...F.qSql, sample_database: { tables: TABLES } }] });
+
+  it("shows a read-only collapsible section below Why this question, only on the SQL question that has data", async () => {
+    await ready(withData());
+    expect(within(card(1)).queryByRole("region", { name: /Sample data/ })).toBeNull();
+    expect(within(card(2)).queryByRole("region", { name: /Sample data/ })).toBeNull();
+    const section = within(card(3)).getByRole("region", { name: "Sample data the student will query" });
+    const why = within(card(3)).getByRole("region", { name: "Why this question" });
+    expect(why.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(section).getByText('orders"><b>')).toBeInTheDocument();
+    expect(section.querySelector("b")).toBeNull();
+    expect(within(section).getByText("25.5")).toBeInTheDocument();
+    expect(section.querySelector(".sample-null")!.textContent).toBe("NULL");
+    expect(within(section).queryByRole("textbox")).toBeNull();
+    const toggle = within(section).getByRole("button", { name: /Sample data the student will query/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(section).queryByText("25.5")).toBeNull();
+  });
+
+  it("is hidden when the question has no sample database, and the student preview never shows it", async () => {
+    await ready();
+    expect(screen.queryByText(/Sample data the student will query/)).toBeNull();
+    cleanup();
+    await ready(withData());
+    fireEvent.click(approveBtn(1));
+    fireEvent.click(approveBtn(3));
+    fireEvent.click(preview());
+    const dialog = await screen.findByRole("dialog", { name: "What the student will see" });
+    expect(within(dialog).queryByText(/Sample data the student will query/)).toBeNull();
+  });
+});
+
+// =============================================================================================================
 describe("the cards", () => {
   it("shows the three questions with kind pills, numbering, starter code and the why box", async () => {
     await ready();

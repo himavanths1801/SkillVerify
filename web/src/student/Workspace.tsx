@@ -3,6 +3,7 @@ import { getStudent, runStudent, submitStudent } from "../api/assessments";
 import type { StudentQuestion, StudentRunning } from "../api/assessments";
 import { Button } from "../components/Button";
 import { Modal } from "../components/Modal";
+import { SampleTables } from "../components/SampleTables";
 import { RichText } from "../questions/RichText";
 import { Editor } from "./Editor";
 import { ANNOUNCE_AT, LOW_SECONDS, clock, hasCode, kindName, languageName } from "./format";
@@ -160,7 +161,8 @@ export function Workspace({ token, session, onSubmitted }: Props) {
     if (result.status === "ok" || result.status === "error" || result.status === "timeout") {
       set({ phase: "ran", ran: {
         kind: result.status === "ok" ? "ok" : "error", stdout: result.stdout, stderr: result.stderr,
-        seconds: result.seconds, truncated: result.truncated, compile: result.phase === "compile" } });
+        seconds: result.seconds, truncated: result.truncated, compile: result.phase === "compile",
+        table: result.result_table?.columns ? result.result_table : null } });
     } else if (result.status === "busy") note(BUSY);
     else if (result.status === "wait") note(waitNote(result.retry_after_seconds));
     else if (result.status === "limit") note(LIMIT);
@@ -204,6 +206,9 @@ export function Workspace({ token, session, onSubmitted }: Props) {
               <span className="kind-pill t-caption">{kindName(question.kind)}</span>
             </div>
             <RichText text={question.text} className="t-question" />
+            {question.sample_tables?.length ? (
+              <SampleTables key={question.id} title="Tables you can query" tables={question.sample_tables} className="work-tables" />
+            ) : null}
           </section>
 
           <div className="work-right">
