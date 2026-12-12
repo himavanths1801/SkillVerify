@@ -15,6 +15,8 @@ export type ApiError = {
   fallback_available?: boolean;
   /** Only on `timeout`: the fixed stage name that ran out of time. */
   stage?: string;
+  /** Only on `assessment_exists`: the assessment that was already created for this analysis. */
+  assessment_id?: string;
 };
 
 export type JobState = "queued" | "running" | "done" | "failed";

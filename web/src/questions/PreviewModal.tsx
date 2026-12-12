@@ -3,7 +3,7 @@ import type { KeyboardEvent } from "react";
 import { Button } from "../components/Button";
 import { RichText } from "./RichText";
 import type { ReviewItem } from "./storage";
-import { languageLabel } from "./format";
+import { kindLabel, languageLabel } from "./format";
 
 const FOCUSABLE = 'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
 
@@ -46,14 +46,17 @@ export function PreviewModal({ items, onClose }: Props) {
 
   return (
     <div className="modal-dim" data-testid="modal-dim" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }} onKeyDown={keys}>
-      <div ref={panelRef} className="modal-panel" data-mode="student" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div ref={panelRef} className="modal-panel theme-student modal-panel--preview" role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <h2 id={titleId} className="modal-panel__title">What the student will see</h2>
-        <p className="modal-panel__note t-caption">The full student screen, with the editor and timer, comes in a later step.</p>
+        <p className="modal-panel__note t-caption">This is what the student reads. The editor and timer open when they start.</p>
         <ol className="preview-list">
           {items.map((item, index) => (
             <li key={item.question.id} className="preview-item">
-              <h3 className="preview-item__no t-caption">Question {index + 1}</h3>
-              <RichText text={item.text} className="preview-item__text t-body" />
+              <div className="preview-item__head">
+                <h3 className="preview-item__no t-label">Question {index + 1}</h3>
+                <span className="kind-pill t-caption">{kindLabel(item.question.kind)}</span>
+              </div>
+              <RichText text={item.text} className="preview-item__text t-question" />
               {item.question.starter_code.trim() !== "" ? (
                 <pre className="code__box t-code" tabIndex={0} aria-label={`Starter code, ${languageLabel(item.question.language)}`}>
                   <code>{item.question.starter_code.replace(/\s+$/, "")}</code>

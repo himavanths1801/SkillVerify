@@ -5,6 +5,7 @@ import { DesignSystemPage, NotFoundPage, ScorePage, StudentQuestionPage } from "
 import { AssessmentPage } from "../questions/AssessmentPage";
 import { QuestionsPage, QuestionsStartPage } from "../questions/QuestionsPage";
 import { ScoreResultPage } from "../score/ScoreResultPage";
+import { StudentApp } from "../student/StudentApp";
 import { UploadPage } from "../upload/UploadPage";
 
 export function App() {
@@ -15,6 +16,7 @@ export function App() {
       <Route path="/student" element={<StudentLayout />}>
         <Route path="question" element={<StudentQuestionPage />} />
       </Route>
+      <Route path="/student/:token" element={<StudentApp />} />
       <Route element={<RecruiterLayout />}>
         <Route path="/recruiter/upload" element={<UploadPage />} />
         <Route path="/recruiter/score" element={<ScorePage />} />

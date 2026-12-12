@@ -5,7 +5,6 @@ export type ReviewItem = { question: Question; status: ItemStatus; text: string 
 export type StoredReview = { runIds: string[]; items: ReviewItem[]; skipped: SkippedSkill[] };
 
 const reviewKey = (id: string) => `skillverify.review.${id}`;
-const assessmentKey = (id: string) => `skillverify.assessment.${id}`;
 
 function isStored(value: unknown): value is StoredReview {
   if (typeof value !== "object" || value === null) return false;
@@ -33,14 +32,22 @@ export function saveReview(id: string, review: StoredReview): void {
   }
 }
 
-/** What the next step (the student screen) needs: id, text, language and starter code of each approved question. */
-export type AssessmentQuestion = { id: string; text: string; language: string; starter_code: string };
+const analysisOfKey = (assessmentId: string) => `skillverify.assessment-analysis.${assessmentId}`;
 
-export function saveAssessment(id: string, questions: AssessmentQuestion[]): void {
+/** The API does not give an assessment's analysis id, so the review that created it is remembered here (this browser only). */
+export function rememberAnalysis(assessmentId: string, analysisId: string): void {
   try {
-    window.sessionStorage.setItem(assessmentKey(id), JSON.stringify(questions));
+    window.localStorage.setItem(analysisOfKey(assessmentId), analysisId);
   } catch {
-    // see above
+    // storage blocked: "Back to review" then goes back in the browser history instead
+  }
+}
+
+export function analysisOf(assessmentId: string): string | null {
+  try {
+    return window.localStorage.getItem(analysisOfKey(assessmentId));
+  } catch {
+    return null;
   }
 }
 

@@ -11,6 +11,8 @@ import "./styles/app.css";
 import "./styles/upload.css";
 import "./styles/score.css";
 import "./styles/questions.css";
+import "./styles/student.css";
+import "./styles/assessment.css";
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -19,7 +21,7 @@ import { App } from "./app/App";
 import { ThemeProvider } from "./ThemeProvider";
 
 // Start in the mode of the page being opened, so a direct visit to /student/* does not fade in from recruiter.
-const initialMode = window.location.pathname.startsWith("/student") ? "student" : "recruiter";
+const initialMode = window.location.pathname === "/student/question" ? "student" : "recruiter";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

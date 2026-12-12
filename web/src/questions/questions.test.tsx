@@ -23,6 +23,8 @@ type Server = {
   start?: Seq;
   retry?: Seq;
   replace?: Seq;
+  create?: Seq;      // POST /api/analyses/j1/assessments
+  assessment?: Seq;  // GET /api/assessments/as_1
 };
 
 function pick(seq: Seq | undefined, counters: Map<unknown, number>): Reply | Promise<Reply> {
@@ -48,6 +50,8 @@ function install(server: Server) {
     else if (path === "/api/analyses/j1/questions" && method === "POST") reply = pick(server.start, counters);
     else if (path === "/api/analyses/j1/questions/retry") reply = pick(server.retry, counters);
     else if (path === "/api/analyses/j1/questions/replace") reply = pick(server.replace, counters);
+    else if (path === "/api/analyses/j1/assessments" && method === "POST") reply = pick(server.create, counters);
+    else if (path === "/api/assessments/as_1" && method === "GET") reply = pick(server.assessment, counters);
     else reply = { status: 404, body: { message: "not found" } };
     reply = await reply;
     if (reply instanceof Error) throw reply;
@@ -531,33 +535,39 @@ describe("approving", () => {
     expect(preview()).toBeEnabled();
   });
 
-  it("Create Assessment stores the approved questions (with edited text) and goes to the placeholder", async () => {
-    await ready();
+  const CREATED = { assessment_id: "as_1", status: "not_started", student_path: "/student/tok-abcdefghijklmnopqrstuvwxyz0123456789",
+    expires_at: new Date(Date.now() + 7 * 86400000).toISOString(), time_limit_minutes: 45, question_count: 3,
+    candidate_name: "Priya Raman", job_title: "Data Analyst" };
+  const STATUS = { ...CREATED, started_at: null, submitted_at: null, seconds_left: null, submitted_automatically: false, answers_with_code: 0 };
+  const withCreate: Server = { ...done(F.RUN_OK), create: { status: 201, body: CREATED }, assessment: ok(STATUS) };
+
+  it("Create Assessment opens the dialog, sends the approved ids and the edited text, and goes to the created page", async () => {
+    const api = await ready(withCreate);
     fireEvent.click(within(card(1)).getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Question 1 text" }), { target: { value: "My own text for the first question" } });
     fireEvent.click(within(card(1)).getByRole("button", { name: "Done" }));
     for (const n of [1, 2, 3]) fireEvent.click(approveBtn(n));
     fireEvent.click(create());
-    expect(await screen.findByRole("heading", { level: 1, name: "Assessment created." })).toBeInTheDocument();
-    expect(screen.getByText("The student screen comes in a later step.")).toBeInTheDocument();
-    const stored = JSON.parse(window.sessionStorage.getItem("skillverify.assessment.j1")!);
-    expect(stored).toEqual([
-      { id: "q_aaaaaaa1", text: "My own text for the first question", language: "python", starter_code: F.qFix.starter_code },
-      { id: "q_aaaaaaa2", text: F.qWrite.question, language: "python", starter_code: F.qWrite.starter_code },
-      { id: "q_aaaaaaa3", text: F.qSql.question, language: "sql", starter_code: F.qSql.starter_code },
-    ]);
-    const steps = within(screen.getByRole("navigation", { name: "Progress" })).getAllByRole("listitem");
-    expect(steps.every((s) => s.getAttribute("aria-current") !== "step")).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Back to question review" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create assessment" });
+    fireEvent.change(within(dialog).getByLabelText("Time limit (minutes)"), { target: { value: "45" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create assessment" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Assessment created" })).toBeInTheDocument();
+    const sent = api.calls.find((c) => c.method === "POST" && c.path === "/api/analyses/j1/assessments")!;
+    expect(JSON.parse(sent.body!)).toEqual({
+      time_limit_minutes: 45,
+      questions: [{ id: "q_aaaaaaa1", text: "My own text for the first question" }, { id: "q_aaaaaaa2" }, { id: "q_aaaaaaa3" }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Back to review" }));
     expect(await screen.findByText(/3 questions, 3 approved/)).toBeInTheDocument(); // the stored review is used
   });
 
-  it("Create Assessment still works when storage is blocked", async () => {
-    await ready();
+  it("Create Assessment still works when browser storage is blocked", async () => {
+    await ready(withCreate);
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
     for (const n of [1, 2, 3]) fireEvent.click(approveBtn(n));
     fireEvent.click(create());
-    expect(await screen.findByRole("heading", { level: 1, name: "Assessment created." })).toBeInTheDocument();
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Create assessment" })).getByRole("button", { name: "Create assessment" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Assessment created" })).toBeInTheDocument();
   });
 });
 
@@ -878,9 +888,12 @@ describe("Preview as student", () => {
   it("shows only the approved questions, in order, in the student theme, without recruiter material", async () => {
     const dialog = await open();
     expect(dialog).toHaveAttribute("aria-modal", "true");
-    expect(dialog).toHaveAttribute("data-mode", "student");
+    expect(dialog).toHaveClass("theme-student");
+    expect(dialog).not.toHaveAttribute("data-mode");
     expect(document.body.getAttribute("data-mode")).toBe("recruiter"); // the page is not themed
-    expect(within(dialog).getByText("The full student screen, with the editor and timer, comes in a later step.")).toBeInTheDocument();
+    expect(within(dialog).getByText("This is what the student reads. The editor and timer open when they start.")).toBeInTheDocument();
+    expect(within(dialog).getAllByText("Fix the bug")).toHaveLength(1);
+    expect(within(dialog).getAllByText("Write code")).toHaveLength(1);
     expect(within(dialog).getByText("Question 1")).toBeInTheDocument();
     expect(within(dialog).getByText("Question 2")).toBeInTheDocument();
     expect(within(dialog).queryByText("Question 3")).toBeNull();

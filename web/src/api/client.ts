@@ -17,8 +17,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 /** The API sends `{error: {...}}` for validation errors and `{message}` for 404/409. Anything else is `unknown`. */
 function toApiError(body: unknown): ApiError {
   if (isObject(body) && isObject(body.error) && typeof body.error.code === "string") {
-    const { code, message, retryable, fallback_available, stage } = body.error;
+    const { code, message, retryable, fallback_available, stage, assessment_id } = body.error;
     const error: ApiError = { code, message: typeof message === "string" ? message : "", retryable: retryable === true };
+    if (typeof assessment_id === "string") error.assessment_id = assessment_id;
     if (typeof fallback_available === "boolean") error.fallback_available = fallback_available;
     if (typeof stage === "string") error.stage = stage;
     return error;
@@ -28,7 +29,7 @@ function toApiError(body: unknown): ApiError {
 }
 
 /** One call. A thrown `fetch` (server not running) becomes the `network` error. Request bodies are never logged. */
-async function call<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
+export async function call<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
   let response: Response;
   try {
     response = await fetch(`${API_URL}${path}`, init);

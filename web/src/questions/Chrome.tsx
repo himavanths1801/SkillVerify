@@ -26,13 +26,14 @@ type BarProps = {
   onPreview?: () => void;
   onCreate?: () => void;
   previewRef?: Ref<HTMLButtonElement>;
+  createRef?: Ref<HTMLButtonElement>;
 };
 
-export function BottomBar({ previewDisabled, createDisabled, onPreview, onCreate, previewRef }: BarProps) {
+export function BottomBar({ previewDisabled, createDisabled, onPreview, onCreate, previewRef, createRef }: BarProps) {
   return (
     <div className="review__bar">
       <Button variant="secondary" ref={previewRef} disabled={previewDisabled} onClick={onPreview}>Preview as student</Button>
-      <Button disabled={createDisabled} onClick={onCreate}>Create Assessment</Button>
+      <Button ref={createRef} disabled={createDisabled} onClick={onCreate}>Create Assessment</Button>
     </div>
   );
 }

@@ -7,13 +7,14 @@ import { Card } from "../components/Card";
 import { Icon } from "../components/Icon";
 import { bannerText } from "../upload/errors";
 import { BottomBar, Header } from "./Chrome";
+import { CreateAssessmentDialog } from "./CreateAssessmentDialog";
 import { DroppedBar } from "./DroppedBar";
 import { MIN_APPROVED, plural } from "./format";
 import { PreviewModal } from "./PreviewModal";
 import { QuestionCard } from "./QuestionCard";
 import type { FocusRequest } from "./QuestionCard";
 import { SkillsCard } from "./SkillsCard";
-import { loadReview, matchesRun, saveAssessment, saveReview } from "./storage";
+import { loadReview, matchesRun, rememberAnalysis, saveReview } from "./storage";
 import type { ReviewItem } from "./storage";
 
 const NO_REPLACEMENT = "There is no other code in the candidate's repos to ask about.";
@@ -49,6 +50,7 @@ export function ReviewScreen({ id, run, name, jobTitle, score }: Props) {
   const [notes, setNotes] = useState<Record<string, Note>>({});
   const [focus, setFocus] = useState<FocusRequest>(null);
   const [preview, setPreview] = useState(false);
+  const [creating, setCreating] = useState(false);
   const previewRef = useRef<HTMLButtonElement>(null);
   const focusCount = useRef(0);
 
@@ -120,11 +122,9 @@ export function ReviewScreen({ id, run, name, jobTitle, score }: Props) {
     ask("heading", fresh.question.id);
   };
 
-  const create = () => {
-    saveAssessment(id, approved.map((item) => ({
-      id: item.question.id, text: item.text, language: item.question.language, starter_code: item.question.starter_code,
-    })));
-    navigate(`/recruiter/assessment/${id}`);
+  const created = (assessmentId: string, fresh: boolean) => {
+    rememberAnalysis(assessmentId, id); // the assessment page needs the way back to this review
+    navigate(`/recruiter/assessment/${assessmentId}`, { state: { created: fresh } });
   };
   const closePreview = () => {
     setPreview(false);
@@ -212,9 +212,13 @@ export function ReviewScreen({ id, run, name, jobTitle, score }: Props) {
         previewDisabled={approved.length < 1}
         createDisabled={!canCreate}
         onPreview={() => setPreview(true)}
-        onCreate={create}
+        onCreate={() => setCreating(true)}
       />
       {preview ? <PreviewModal items={approved} onClose={closePreview} /> : null}
+      {creating ? (
+        <CreateAssessmentDialog analysisId={id} name={name} jobTitle={jobTitle} items={approved}
+                                onClose={() => setCreating(false)} onDone={created} />
+      ) : null}
     </div>
   );
 }
