@@ -27,11 +27,18 @@ export function formatPoints(value: number | null | undefined): string {
 
 export const tierLabel = (tier: SkillRow["tier"]): string => (tier === "must_have" ? "Must-have" : "Nice-to-have");
 
-export type Evidence = "found" | "look" | "unchecked" | "unclaimed";
+export type Evidence = "found" | "look" | "notfound" | "unchecked" | "unclaimed";
 
-/** The evidence badge of a row, from the real `reason` / `github_status` values of score.py. */
-export function evidenceOf(row: SkillRow): Evidence {
+/**
+ * The evidence badge of a row, from the real `reason` / `github_status` values of score.py.
+ * "Not found in code": a claimed skill the scanner can look for, nothing found after a COMPLETE scan (credit stays 0.5).
+ * Git is the one skill the scanner cannot see; the API checks the candidate's own commits and, when that check ran
+ * fully and found none, says so in `meta.git_evidence.outcome`, which gives Git the same label.
+ */
+export function evidenceOf(row: SkillRow, meta?: JobMeta | null): Evidence {
+  if (row.claimed && row.skill === "Git" && row.reason === "not_detectable" && meta?.git_evidence?.outcome === "not_found") return "notfound";
   if (row.reason === "not_detectable" || row.github_status === "not_detectable_from_github") return "unchecked";
+  if (row.claimed && row.reason === "not_found_on_github" && row.github_status === "not_found" && row.basis === "full_scan") return "notfound";
   if (row.reason === "not_claimed") return "unclaimed";
   if (row.claimed && row.reason === "confirmed") return "found";
   if (row.claimed && ["weak_evidence", "not_found_on_github", "scan_incomplete", "unconfirmed"].includes(row.reason)) return "look";

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
-import type { AssessmentStatus } from "../api/assessments";
+import { gradeAgain } from "../api/assessments";
+import type { AssessmentStatus, GradingStatus } from "../api/assessments";
 import { useAssessment } from "../api/useAssessment";
 import { STEPS } from "../app/steps";
 import { Banner } from "../components/Banner";
@@ -24,6 +25,15 @@ export function linkDays(expiresAt: string, now = Date.now()): number {
 }
 
 const PILL: Record<AssessmentStatus["status"], string> = { not_started: "Not started", in_progress: "In progress", submitted: "Submitted" };
+/** The chip of a submitted attempt while its answers are graded. No grade, score or verdict appears on this page. */
+const GRADING_PILL: Record<GradingStatus, string> = {
+  submitted: "Submitted", grading: "Grading", graded: "Graded", grading_incomplete: "Grading incomplete",
+};
+
+export function pillOf(status: AssessmentStatus): { key: string; text: string } {
+  if (status.status === "submitted" && status.grading_status) return { key: status.grading_status, text: GRADING_PILL[status.grading_status] };
+  return { key: status.status, text: PILL[status.status] };
+}
 
 export function statusLine(status: AssessmentStatus): string {
   if (status.status === "not_started") return "Waiting for the student to open the link.";
@@ -77,7 +87,8 @@ export function AssessmentPage() {
   const { id = "" } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
-  const { status, error } = useAssessment(id);
+  const { status, error, reload } = useAssessment(id);
+  const [again, setAgain] = useState(false);
   const justCreated = (location.state as { created?: boolean } | null)?.created === true;
 
   if (error && !status) {
@@ -96,6 +107,13 @@ export function AssessmentPage() {
   }
 
   const created = justCreated && status.status === "not_started";
+  const pill = pillOf(status);
+  const gradeOnce = async () => {
+    setAgain(true);
+    await gradeAgain(id);
+    setAgain(false);
+    reload();
+  };
   const analysis = analysisOf(id);
   const back = () => (analysis ? navigate(`/recruiter/questions/${analysis}`) : navigate(-1));
   const rows: [string, string][] = [
@@ -108,7 +126,7 @@ export function AssessmentPage() {
       <Card className="assess-head">
         <div className="assess-head__top">
           <h1 className="t-heading" tabIndex={-1}>{created ? "Assessment created" : "Assessment status"}</h1>
-          {!created ? <span className={`assess-pill assess-pill--${status.status} t-caption`}>{PILL[status.status]}</span> : null}
+          {!created ? <span className={`assess-pill assess-pill--${pill.key} t-caption`}>{pill.text}</span> : null}
         </div>
         <dl className="assess-rows t-body">
           {rows.map(([label, value]) => (
@@ -123,7 +141,20 @@ export function AssessmentPage() {
           {status.status === "submitted" && status.submitted_automatically ? (
             <p className="t-body">The time ran out, so it was submitted automatically.</p>
           ) : null}
-          <p className="assess-state__later t-body">Results appear here in a later step.</p>
+          {status.grading_status === "grading" || status.grading_status === "submitted" ? (
+            <p className="t-body">The answers are being graded. This page updates by itself.</p>
+          ) : null}
+          {status.grading_status === "grading_incomplete" ? (
+            <div className="assess-state__again">
+              <p className="t-body">Some answers could not be graded.</p>
+              <Button variant="secondary" disabled={again} onClick={() => void gradeOnce()}>Grade again</Button>
+            </div>
+          ) : null}
+          {status.grading_status === "graded" || status.grading_status === "grading_incomplete" ? (
+            <div><Link className="sv-btn sv-btn--secondary" to={`/recruiter/assessment/${id}/results`}>View results</Link></div>
+          ) : (
+            <p className="assess-state__later t-body">Results appear here in a later step.</p>
+          )}
         </Card>
       ) : null}
 

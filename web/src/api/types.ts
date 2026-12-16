@@ -32,6 +32,17 @@ export type JobMeta = {
   scan?: { repo_cap: number; repos_total: number | null; repos_used: number | null; capped: boolean } | null;
   /** Seconds per finished stage, by stage name. */
   timings?: Record<string, number>;
+  /** The Git commit check (only when the job lists Git). Stored for a later results screen; the page uses `outcome` only. */
+  git_evidence?: {
+    outcome: "confirmed" | "not_found" | "unavailable";
+    reason: string;
+    pool_size: number;
+    repos_checked: string[];
+    repos_with_commits: string[];
+    latest_commit_date: string | null;
+    commits_in_window: number | null;
+    requests_used: number;
+  } | null;
 };
 
 export type JobStatus = {

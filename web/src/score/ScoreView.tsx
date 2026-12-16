@@ -25,8 +25,8 @@ function Bar({ value, label, thin }: { value: number | null; label: string; thin
 }
 
 /** The 0-100 score bar: a filled part, a dot at the score and a dashed tick at the cut-off. */
-export function ScoreBar({ value, cutoff }: { value: number | null; cutoff: number }) {
-  const label = `${formatScore(value)}${value === null ? "" : " out of 100"}, suggested cut-off ${cutoff}`;
+export function ScoreBar({ value, cutoff, label: cutoffLabel = "Suggested cut-off" }: { value: number | null; cutoff: number; label?: string }) {
+  const label = `${formatScore(value)}${value === null ? "" : " out of 100"}, ${cutoffLabel.toLowerCase()} ${cutoff}`;
   return (
     <div className="scorebar">
       <div className="scorebar__track" role="img" aria-label={label}>
@@ -36,7 +36,7 @@ export function ScoreBar({ value, cutoff }: { value: number | null; cutoff: numb
       </div>
       <div className="scorebar__labels t-label" aria-hidden="true">
         <span>0</span>
-        <span className="scorebar__cutoff" style={{ left: `${cutoff}%` }}>Suggested cut-off {cutoff}</span>
+        <span className="scorebar__cutoff" style={{ left: `${cutoff}%` }}>{cutoffLabel} {cutoff}</span>
         <span>100</span>
       </div>
     </div>
@@ -56,12 +56,14 @@ function Metric({ title, value, text }: { title: string; value: number | null; t
   );
 }
 
-function EvidenceBadge({ row }: { row: SkillRow }) {
-  switch (evidenceOf(row)) {
+function EvidenceBadge({ row, meta }: { row: SkillRow; meta?: JobMeta | null }) {
+  switch (evidenceOf(row, meta)) {
     case "found":
       return <StatusBadge variant="found">Found in code</StatusBadge>;
     case "look":
       return <StatusBadge variant="gold" />;
+    case "notfound":
+      return <StatusBadge variant="gold">Not found in code</StatusBadge>;
     case "unclaimed":
       return <StatusBadge variant="notstarted">Not claimed</StatusBadge>;
     default:
@@ -211,7 +213,7 @@ export function ScoreView({ result, meta, analysisId }: { result: ScoreResult; m
                 <th scope="row" className="skills-table__skill">{row.skill}</th>
                 <td>{tierLabel(row.tier)}</td>
                 <td>{row.claimed ? "Yes" : "No"}</td>
-                <td><EvidenceBadge row={row} /></td>
+                <td><EvidenceBadge row={row} meta={meta} /></td>
                 <td className="skills-table__num">
                   {row.points === null ? "n/a" : `${formatPoints(row.points)} of ${formatPoints(row.weight)}`}
                 </td>

@@ -62,7 +62,9 @@ describe("formatting helpers", () => {
   it.each<[string, Partial<SkillRow>, string]>([
     ["confirmed", { claimed: true, github_status: "found", reason: "confirmed" }, "found"],
     ["weak evidence", { claimed: true, github_status: "found", reason: "weak_evidence" }, "look"],
-    ["not found", { claimed: true, github_status: "not_found", reason: "not_found_on_github" }, "look"],
+    ["not found (complete scan)", { claimed: true, github_status: "not_found", basis: "full_scan", reason: "not_found_on_github" }, "notfound"],
+    ["not found (language stats only)", { claimed: true, github_status: "not_found", basis: "language_stats_only", reason: "not_found_on_github" }, "look"],
+    ["not found (basis unknown)", { claimed: true, github_status: "not_found", basis: null, reason: "not_found_on_github" }, "look"],
     ["scan incomplete", { claimed: true, github_status: "not_found_scan_incomplete", reason: "scan_incomplete" }, "look"],
     ["unconfirmed", { claimed: true, github_status: "found", reason: "unconfirmed" }, "look"],
     ["not detectable (reason)", { claimed: true, github_status: null, reason: "not_detectable" }, "unchecked"],
@@ -73,6 +75,39 @@ describe("formatting helpers", () => {
     ["something new", { claimed: true, github_status: "weird", reason: "brand_new" }, "unchecked"],
   ])("evidence badge: %s", (_name, over, expected) => {
     expect(evidenceOf(row(over))).toBe(expected);
+  });
+});
+
+describe("Git evidence marker", () => {
+  const git = (over: Partial<SkillRow> = {}) => row({ skill: "Git", claimed: true, github_status: "not_detectable_from_github", basis: "not_checkable", reason: "not_detectable", ...over });
+  const meta = (outcome: "confirmed" | "not_found" | "unavailable"): JobMeta => ({
+    candidate_name: null, job_title: null,
+    git_evidence: { outcome, reason: "", pool_size: 0, repos_checked: [], repos_with_commits: [], latest_commit_date: null, commits_in_window: null, requests_used: 0 },
+  });
+  it("Git is Not found in code only when the check ran fully and found nothing", () => {
+    expect(evidenceOf(git(), meta("not_found"))).toBe("notfound");
+    expect(evidenceOf(git(), meta("unavailable"))).toBe("unchecked");
+    expect(evidenceOf(git(), meta("confirmed"))).toBe("unchecked");
+    expect(evidenceOf(git(), null)).toBe("unchecked");
+    expect(evidenceOf(git())).toBe("unchecked");
+  });
+  it("only Git, and only when claimed, takes the marker", () => {
+    expect(evidenceOf(git({ skill: "Excel" }), meta("not_found"))).toBe("unchecked");
+    expect(evidenceOf(git({ claimed: false, github_status: "not_found", reason: "not_claimed" }), meta("not_found"))).toBe("unclaimed");
+  });
+  it("renders the new label with the Needs a look look, and leaves the other labels alone", () => {
+    const result = clone(fixtureA);
+    result.skills = [git(), row({ claimed: true, github_status: "found", reason: "weak_evidence", skill: "Weak" }),
+      row({ claimed: true, github_status: "not_found_scan_incomplete", basis: "incomplete_scan", reason: "scan_incomplete", skill: "Partial" }),
+      row({ claimed: true, github_status: "not_detectable_from_github", reason: "not_detectable", skill: "Tableau" })];
+    render(<MemoryRouter><ThemeProvider><ScoreView result={result} meta={meta("not_found")} /></ThemeProvider></MemoryRouter>);
+    const table = within(screen.getByRole("table"));
+    expect(table.getAllByText("Not found in code")).toHaveLength(1);
+    expect(table.getAllByText("Needs a look")).toHaveLength(2);
+    expect(table.getAllByText("Not checked")).toHaveLength(1);
+    const badge = table.getByText("Not found in code").closest(".sv-badge")!;
+    expect(badge).toHaveClass("sv-badge--gold");
+    expect(badge.querySelector("svg")).toHaveAttribute("data-icon", "eye");
   });
 });
 
@@ -105,7 +140,7 @@ describe("fixture A (nothing confirmed)", () => {
     const body = rows();
     expect(body).toHaveLength(8);
     expect(body.map((r) => within(r).getByRole("rowheader").textContent)).toEqual(fixtureA.skills.map((s) => s.skill));
-    expect(cells(body[0])).toEqual(["Must-have", "Yes", "Needs a look", "1.5 of 3"]);
+    expect(cells(body[0])).toEqual(["Must-have", "Yes", "Not found in code", "1.5 of 3"]);
     expect(cells(body[3])).toEqual(["Must-have", "Yes", "Not checked", "1.5 of 3"]); // Tableau
     expect(cells(body[5])).toEqual(["Nice-to-have", "No", "Not checked", "0 of 1"]); // Git
     expect(cells(body[6])).toEqual(["Nice-to-have", "No", "Not claimed", "0 of 1"]); // Snowflake
@@ -118,7 +153,8 @@ describe("fixture A (nothing confirmed)", () => {
   it("counts the badges", () => {
     renderView(fixtureA);
     const table = within(screen.getByRole("table"));
-    expect(table.getAllByText("Needs a look")).toHaveLength(4);
+    expect(table.getAllByText("Not found in code")).toHaveLength(4);
+    expect(table.queryByText("Needs a look")).toBeNull();
     expect(table.getAllByText("Not checked")).toHaveLength(3);
     expect(table.getAllByText("Not claimed")).toHaveLength(1);
     expect(table.queryByText("Found in code")).toBeNull();
@@ -127,7 +163,7 @@ describe("fixture A (nothing confirmed)", () => {
   it("every badge has an icon and text, with the right icon", () => {
     renderView(fixtureA);
     const iconOf = (text: string) => screen.getAllByText(text, { selector: ".sv-badge__text" })[0].parentElement!.querySelector("svg")!;
-    expect(iconOf("Needs a look")).toHaveAttribute("data-icon", "eye");
+    expect(iconOf("Not found in code")).toHaveAttribute("data-icon", "eye");
     expect(iconOf("Not checked")).toHaveAttribute("data-icon", "dash");
     expect(iconOf("Not claimed")).toHaveAttribute("data-icon", "circle");
     expect(iconOf("Scan complete")).toHaveAttribute("data-icon", "check");
@@ -189,7 +225,8 @@ describe("fixture B (stronger)", () => {
     expect(screen.getByText("80.8")).toBeInTheDocument();
     const table = within(screen.getByRole("table"));
     expect(table.getAllByText("Found in code")).toHaveLength(3);
-    expect(table.getAllByText("Needs a look")).toHaveLength(1);
+    expect(table.getAllByText("Not found in code")).toHaveLength(1);
+    expect(table.queryByText("Needs a look")).toBeNull();
     expect(cells(rows()[0])).toEqual(["Must-have", "Yes", "Found in code", "3 of 3"]);
     expect(screen.getByRole("table").querySelector("tfoot")).toHaveTextContent("12.5 of 18");
     const hidden = screen.getByRole("heading", { name: "Hidden strengths" }).closest(".sv-card") as HTMLElement;

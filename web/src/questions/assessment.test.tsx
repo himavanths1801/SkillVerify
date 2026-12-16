@@ -421,3 +421,96 @@ describe("the assessment page (created and status)", () => {
     expect(screen.queryByRole("heading", { name: "Assessment created" })).toBeNull();
   });
 });
+
+// =============================================================================================================
+describe("the assessment page: grading states", () => {
+  const SUBMITTED: AssessmentStatus = {
+    assessment_id: "as_1", status: "submitted", student_path: "/student/tok-abcdefghijklmnopqrstuvwxyz0123456789",
+    expires_at: new Date(Date.now() + 7 * 86400000).toISOString(), time_limit_minutes: 75, question_count: 5,
+    candidate_name: "Priya Raman", job_title: "Frontend Developer (React)", started_at: "2026-12-01T10:00:00Z",
+    submitted_at: "2026-12-01T11:20:00Z", seconds_left: null, submitted_automatically: false, answers_with_code: 3,
+  };
+
+  /** GET answers walk through ``states``; a POST to grading/retry is recorded and answers ``{started: true}``. */
+  function open(states: (string | null | undefined)[], retry: unknown = { started: true, grading_status: "grading" }) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    let n = 0;
+    const retries: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        retries.push(url);
+        return new Response(JSON.stringify(retry), { status: 202 });
+      }
+      const state = states[Math.min(n++, states.length - 1)];
+      return new Response(JSON.stringify({ ...SUBMITTED, ...(state === undefined ? {} : { grading_status: state }) }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ThemeProvider><MemoryRouter initialEntries={["/recruiter/assessment/as_1"]}><App /></MemoryRouter></ThemeProvider>,
+    );
+    return { fetchMock, retries };
+  }
+
+  it.each([
+    ["submitted", "Submitted"], ["grading", "Grading"], ["graded", "Graded"], ["grading_incomplete", "Grading incomplete"],
+  ])("shows the %s chip", async (state, text) => {
+    open([state]);
+    await flush();
+    expect(document.querySelector(".assess-pill")).toHaveTextContent(new RegExp(`^${text}$`));
+    expect(document.querySelector(".assess-pill")).toHaveClass(`assess-pill--${state}`);
+  });
+
+  it("an older server without a grading state still shows Submitted", async () => {
+    open([undefined]);
+    await flush();
+    expect(document.querySelector(".assess-pill")).toHaveTextContent(/^Submitted$/);
+    expect(screen.queryByRole("button", { name: "Grade again" })).toBeNull();
+  });
+
+  it("the Grade again button is only there for Grading incomplete", async () => {
+    for (const state of ["submitted", "grading", "graded", null]) {
+      open([state]);
+      await flush();
+      expect(screen.queryByRole("button", { name: "Grade again" })).toBeNull();
+      cleanup();
+    }
+    open(["grading_incomplete"]);
+    await flush();
+    expect(screen.getByRole("button", { name: "Grade again" })).toBeInTheDocument();
+  });
+
+  it("clicking Grade again calls the API and then shows Grading until polling says otherwise", async () => {
+    const { fetchMock, retries } = open(["grading_incomplete", "grading", "grading", "graded"]);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Grade again" }));
+    await flush();
+    expect(retries).toEqual(["http://localhost:8000/api/assessments/as_1/grading/retry"]);
+    expect(document.querySelector(".assess-pill")).toHaveTextContent(/^Grading$/);
+    expect(screen.queryByRole("button", { name: "Grade again" })).toBeNull();
+    const calls = fetchMock.mock.calls.length;
+    await advance(ASSESSMENT_POLL_MS);
+    expect(fetchMock.mock.calls.length).toBe(calls + 1);  // still grading: the page keeps asking every 20 seconds
+    await advance(ASSESSMENT_POLL_MS);
+    expect(document.querySelector(".assess-pill")).toHaveTextContent(/^Graded$/);
+    const after = fetchMock.mock.calls.length;
+    await advance(5 * ASSESSMENT_POLL_MS);
+    expect(fetchMock.mock.calls.length).toBe(after);  // graded: no more asking
+  });
+
+  it("keeps polling while submitted or grading and stops once graded or incomplete", async () => {
+    const { fetchMock } = open(["submitted", "grading", "grading_incomplete"]);
+    await flush();
+    await advance(ASSESSMENT_POLL_MS);
+    await advance(ASSESSMENT_POLL_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await advance(5 * ASSESSMENT_POLL_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows no grade, score, verdict or reason", async () => {
+    open(["graded"]);
+    await flush();
+    const text = document.querySelector(".assess")?.textContent ?? "";
+    for (const word of [/\bpass\b/i, /\bpartial\b/i, /\bfail/i, /score/i, /verdict/i, /selected/i, /reject/i]) expect(text).not.toMatch(word);
+  });
+});

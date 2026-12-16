@@ -13,6 +13,7 @@ import "./styles/score.css";
 import "./styles/questions.css";
 import "./styles/student.css";
 import "./styles/assessment.css";
+import "./styles/results.css";
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";

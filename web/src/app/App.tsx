@@ -4,6 +4,7 @@ import { StudentLayout } from "./StudentLayout";
 import { DesignSystemPage, NotFoundPage, ScorePage, StudentQuestionPage } from "./pages";
 import { AssessmentPage } from "../questions/AssessmentPage";
 import { QuestionsPage, QuestionsStartPage } from "../questions/QuestionsPage";
+import { ResultsPage } from "../results/ResultsPage";
 import { ScoreResultPage } from "../score/ScoreResultPage";
 import { StudentApp } from "../student/StudentApp";
 import { UploadPage } from "../upload/UploadPage";
@@ -24,6 +25,7 @@ export function App() {
         <Route path="/recruiter/questions" element={<QuestionsStartPage />} />
         <Route path="/recruiter/questions/:id" element={<QuestionsPage />} />
         <Route path="/recruiter/assessment/:id" element={<AssessmentPage />} />
+        <Route path="/recruiter/assessment/:id/results" element={<ResultsPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

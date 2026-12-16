@@ -9,7 +9,10 @@
 .assess-row dt { color: var(--text-2); }
 .assess-row dd { margin: 0; color: var(--text); }
 .assess-pill { display: inline-flex; align-items: center; height: var(--badge-h); padding: 0 12px; border-radius: 999px; background: var(--fill); color: var(--on-fill); font-weight: 500; }
-.assess-pill--in_progress { background: var(--accent-wash); color: var(--on-accent-wash); }
+.assess-pill--in_progress,
+.assess-pill--grading { background: var(--accent-wash); color: var(--on-accent-wash); }
+.assess-pill--grading_incomplete { background: var(--gold-wash); color: var(--gold-text); }
+.assess-state__again { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .assess-quiet { margin: 0; color: var(--text-2); }
 .assess-state { display: flex; flex-direction: column; gap: 12px; }
 .assess-state p { margin: 0; }
