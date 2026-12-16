@@ -21,6 +21,7 @@ from skillverify_questions.signals import Signals
 
 from api import errors, pacing, pipeline, sampledb, settings
 from api.jobs import DONE, FAILED, QUEUED, RUNNING, JobManager
+from api.models import ModelChain
 from api.retry import RetryingProvider, is_temporary
 
 log = logging.getLogger("skillverify.api")
@@ -97,10 +98,11 @@ class _RunProvider:
     """
 
     def __init__(self, deps: pipeline.Dependencies, publish: Callable[[str, bool], None],
-                 publish_counts: Optional[Callable[[dict, int], None]] = None, deadline: Optional[float] = None) -> None:
+                 publish_counts: Optional[Callable[[dict, int], None]] = None, deadline: Optional[float] = None,
+                 chain: Optional[ModelChain] = None) -> None:
         self._deps, self._publish = deps, publish
         self._publish_counts = publish_counts or (lambda used, fallbacks: None)
-        self._chain = deps.question_chain
+        self._chain = chain if chain is not None else deps.question_chain  # the grader passes its own chain
         self._deadline = deadline
         self._skip: set[str] = set()  # entries not used again in this run
         self._left: Optional[str] = None  # the entry one oversized request had to leave

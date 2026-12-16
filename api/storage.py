@@ -42,6 +42,18 @@ _SCHEMA = (
     " auto INTEGER NOT NULL DEFAULT 0, last_activity REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS assessment_answers (assessment_id TEXT NOT NULL, question_id TEXT NOT NULL,"
     " code TEXT NOT NULL, saved REAL NOT NULL, PRIMARY KEY (assessment_id, question_id))",
+    # Grading (additive: created on open when missing, so an older database opens unchanged). One row per attempt
+    # for its state, one row per question for its grade (a JSON object: verdict, reason, basis, status, override...).
+    "CREATE TABLE IF NOT EXISTS assessment_grading (assessment_id TEXT PRIMARY KEY, state TEXT NOT NULL,"
+    " started REAL, finished REAL)",
+    "CREATE TABLE IF NOT EXISTS assessment_grades (assessment_id TEXT NOT NULL, question_id TEXT NOT NULL,"
+    " data TEXT NOT NULL, PRIMARY KEY (assessment_id, question_id))",
+    # The recruiter-only material of each question (reference notes, skill, tier), kept apart from the student-facing
+    # snapshot in ``assessments.questions`` so that snapshot stays exactly what the student may see.
+    "CREATE TABLE IF NOT EXISTS assessment_private (assessment_id TEXT NOT NULL, question_id TEXT NOT NULL,"
+    " data TEXT NOT NULL, PRIMARY KEY (assessment_id, question_id))",
+    # The recruiter's own marks on an assessment: the cut-off marker (0 to 100, null = not set) and the overall note.
+    "CREATE TABLE IF NOT EXISTS assessment_review (assessment_id TEXT PRIMARY KEY, cutoff REAL, note TEXT)",
 )
 
 
@@ -291,15 +303,80 @@ class Store:
         return self._run(lambda conn: [row[0] for row in conn.execute(
             "SELECT id FROM assessments WHERE started IS NOT NULL AND submitted IS NULL")], [])
 
-    def purge_assessments(self, days: int) -> int:
-        """Delete assessments with no activity for ``days`` days, with their answers. One in progress is never deleted."""
+    # -- grading (state of the attempt, one grade per question) ----------------------------------------------
+    def save_grading(self, assessment_id: str, state: str, started: Optional[float], finished: Optional[float]) -> bool:
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute("INSERT OR REPLACE INTO assessment_grading (assessment_id, state, started, finished)"
+                         " VALUES (?, ?, ?, ?)", (assessment_id, state, started, finished))
+            return True
+        return bool(self._run(work, False))
+
+    def save_grade(self, assessment_id: str, question_id: str, data: dict) -> bool:
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute("INSERT OR REPLACE INTO assessment_grades (assessment_id, question_id, data) VALUES (?, ?, ?)",
+                         (assessment_id, question_id, json.dumps(data)))
+            return True
+        return bool(self._run(work, False))
+
+    def save_private(self, assessment_id: str, question_id: str, data: dict) -> bool:
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute("INSERT OR REPLACE INTO assessment_private (assessment_id, question_id, data) VALUES (?, ?, ?)",
+                         (assessment_id, question_id, json.dumps(data)))
+            return True
+        return bool(self._run(work, False))
+
+    def load_private(self, assessment_id: str) -> dict:
+        def work(conn: sqlite3.Connection) -> dict:
+            rows = conn.execute("SELECT question_id, data FROM assessment_private WHERE assessment_id = ?",
+                                (assessment_id,)).fetchall()
+            return {row[0]: json.loads(row[1]) for row in rows}
+        return self._run(work, {})
+
+    def load_grading(self, assessment_id: str) -> dict:
+        """``{"state", "started", "finished", "grades": {question id: grade}}``; state None when never graded."""
+        def work(conn: sqlite3.Connection) -> dict:
+            row = conn.execute("SELECT state, started, finished FROM assessment_grading WHERE assessment_id = ?",
+                               (assessment_id,)).fetchone()
+            rows = conn.execute("SELECT question_id, data FROM assessment_grades WHERE assessment_id = ?",
+                                (assessment_id,)).fetchall()
+            return {"state": row[0] if row else None, "started": row[1] if row else None,
+                    "finished": row[2] if row else None, "grades": {r[0]: json.loads(r[1]) for r in rows}}
+        return self._run(work, {"state": None, "started": None, "finished": None, "grades": {}})
+
+    def save_review(self, assessment_id: str, cutoff: Optional[float], note: Optional[str]) -> bool:
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute("INSERT OR REPLACE INTO assessment_review (assessment_id, cutoff, note) VALUES (?, ?, ?)",
+                         (assessment_id, cutoff, note))
+            return True
+        return bool(self._run(work, False))
+
+    def load_review(self, assessment_id: str) -> dict:
+        """``{"cutoff", "note"}``; both None when the recruiter has set neither."""
+        def work(conn: sqlite3.Connection) -> dict:
+            row = conn.execute("SELECT cutoff, note FROM assessment_review WHERE assessment_id = ?",
+                               (assessment_id,)).fetchone()
+            return {"cutoff": row[0] if row else None, "note": row[1] if row else None}
+        return self._run(work, {"cutoff": None, "note": None})
+
+    def unfinished_grading_ids(self) -> list[str]:
+        """Attempts whose grading was queued or running (a restart found them that way)."""
+        return self._run(lambda conn: [row[0] for row in conn.execute(
+            "SELECT assessment_id FROM assessment_grading WHERE state IN ('queued', 'running')")], [])
+
+    def purge_assessments(self, days: int, submitted_days: Optional[int] = None) -> int:
+        """Delete assessments with no activity for ``days`` days (``submitted_days`` for one that was submitted, which
+        keeps its grades longer), with their answers and grades. One in progress is never deleted."""
         cutoff = self._clock() - days * SECONDS_PER_DAY
+        submitted_cutoff = self._clock() - (days if submitted_days is None else submitted_days) * SECONDS_PER_DAY
 
         def work(conn: sqlite3.Connection) -> int:
-            where = "last_activity < ? AND NOT (started IS NOT NULL AND submitted IS NULL)"
-            conn.execute(f"DELETE FROM assessment_answers WHERE assessment_id IN (SELECT id FROM assessments WHERE {where})",
-                         (cutoff,))
-            return conn.execute(f"DELETE FROM assessments WHERE {where}", (cutoff,)).rowcount
+            where = ("((submitted IS NULL AND last_activity < ?) OR (submitted IS NOT NULL AND last_activity < ?))"
+                     " AND NOT (started IS NOT NULL AND submitted IS NULL)")
+            gone = f"SELECT id FROM assessments WHERE {where}"
+            for table in ("assessment_answers", "assessment_grades", "assessment_grading", "assessment_private",
+                          "assessment_review"):
+                conn.execute(f"DELETE FROM {table} WHERE assessment_id IN ({gone})", (cutoff, submitted_cutoff))
+            return conn.execute(f"DELETE FROM assessments WHERE {where}", (cutoff, submitted_cutoff)).rowcount
         return int(self._run(work, 0))
 
     # -- retention ------------------------------------------------------------------------------------------

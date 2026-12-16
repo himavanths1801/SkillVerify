@@ -31,12 +31,12 @@ class FakeTime:
         self.now += seconds
 
 
-def question(number, path=None, kind=None, language="python", **extra):
+def question(number, path=None, kind=None, language="python", tier=None, **extra):
     kind = kind or ("fix_code" if number % 2 else "write_code")
     base = {"id": f"q_{number:04d}", "kind": kind, "question": f"Question text number {number}.", "language": language,
             "starter_code": f"# starter {number}\nx = {number}", "reference_notes": DENY["notes"],
             "why": {"repo": DENY["repo"], "path": path or PATHS[(number - 1) % len(PATHS)], "skill": DENY["skill"],
-                    "tier": DENY["tier"], "claimed": True, "top_ranked": True, "reason": DENY["reason"],
+                    "tier": tier or DENY["tier"], "claimed": True, "top_ranked": True, "reason": DENY["reason"],
                     "symbols": [DENY["symbol"]]}}
     if kind == "fix_code":
         base["failing_example"] = {"input": DENY["example_in"], "expected": DENY["example_out"],
@@ -45,9 +45,10 @@ def question(number, path=None, kind=None, language="python", **extra):
     return base
 
 
-def saved_run(count=5, replacements=1):
-    """(result, replacement entries): ``count`` questions in the run and ``replacements`` saved beside it."""
-    items = [question(n) for n in range(1, count + 1)]
+def saved_run(count=5, replacements=1, tiers=None, custom=None):
+    """(result, replacement entries): ``count`` questions in the run and ``replacements`` saved beside it. ``tiers``
+    maps a question number to its tier and ``custom`` to extra arguments of ``question``."""
+    items = [question(n, tier=(tiers or {}).get(n), **(custom or {}).get(n, {})) for n in range(1, count + 1)]
     result = {"schema_version": 1, "status": "ok", "message": None, "generated_at": "2026-11-27T10:00:00+00:00",
               "limits": {"min": 3, "max": 5}, "questions": items, "skipped_skills": [], "dropped": [],
               "counts": {"questions": count, "dropped": 0, "normalised": 0, "starter_built": 0, "starter_empty": 0,
@@ -59,13 +60,15 @@ def saved_run(count=5, replacements=1):
 class Rig:
     """A world with a finished analysis whose saved question run is the crafted one above (no model is called)."""
 
-    def __init__(self, make_env, clock, folder, monkeypatch, count=5, replacements=1, disk=None, runner=None):
+    def __init__(self, make_env, clock, folder, monkeypatch, count=5, replacements=1, disk=None, runner=None,
+                 tiers=None, custom=None, **env_kwargs):
         self.make_env, self.clock, self.folder, self.disk, self.runner = make_env, clock, folder, disk, runner
+        self.env_kwargs = env_kwargs
         self.time = FakeTime()
         monkeypatch.setattr(assessments, "_clock", self.time)
-        self.world = build(make_env, clock, folder, disk=disk, runner=runner)
+        self.world = build(make_env, clock, folder, disk=disk, runner=runner, **env_kwargs)
         self.job_id = self.world.analysis()
-        result, extra = saved_run(count, replacements)
+        result, extra = saved_run(count, replacements, tiers, custom)
         self.result, self.replacements = result, extra
         self.world.store.save_run(self.job_id, "ok", result, {"model": "model-a", "models_used": {}, "fallbacks": 0},
                                   None, replacements=extra)
@@ -77,7 +80,7 @@ class Rig:
 
     def restart(self):
         """A new server process on the same data folder."""
-        self.attach(build(self.make_env, self.clock, self.folder, disk=self.disk, runner=self.runner))
+        self.attach(build(self.make_env, self.clock, self.folder, disk=self.disk, runner=self.runner, **self.env_kwargs))
         return self
 
     # -- requests -----------------------------------------------------------------------------------------

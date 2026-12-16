@@ -9,8 +9,9 @@ and then drafts interview questions grounded in the candidate's own code, for a 
 > screen, the code sandbox and AI grading are **not built yet**. Expect rough edges; see [Status](#status) and
 > [Known limits](#known-limits).
 
-SkillVerify produces **evidence for a human, never a hiring verdict**: there is no pass/fail, no threshold and no
-"recommended" label anywhere. A CV claim is not proof, and a missing GitHub signal is not proof of absence.
+SkillVerify produces **evidence for a human, never a hiring verdict**: there is no automatic pass/fail, no selected or
+"recommended" label anywhere. The only threshold is a cut-off the recruiter sets themselves: it is a marker on the score
+bar with a neutral "Above cut-off" / "Below cut-off" line, and it changes no score. A CV claim is not proof, and a missing GitHub signal is not proof of absence.
 
 ## Status
 

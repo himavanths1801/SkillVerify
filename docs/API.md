@@ -107,6 +107,12 @@ finishes, and are kept after the job is `done`. They are for display only and ar
   `repos_total > repos_used`. `repos_total` and `repos_used` are `null` when the GitHub client cannot report them.
   The analysis `result` is NOT changed by this: for a capped account the Score screen's "N of M repositories scanned"
   reads "N of N" until a later small website change shows `meta.scan`.
+- `git_evidence` (additive and optional: only present when the job description lists Git and there was GitHub evidence to
+  check; analyses saved before it existed simply lack it): `{"outcome": "confirmed" | "not_found" | "unavailable", "reason",
+  "pool_size", "repos_checked": [repo names], "repos_with_commits": [repo names], "latest_commit_date", "commits_in_window",
+  "requests_used"}`. Stored for a later results screen; the page uses only `outcome` (`not_found` makes the Git row read
+  "Not found in code"). `confirmed` is already in the `result` (Git scores as found). `commits_in_window` is only set when the
+  scan data already showed own commits (no request). No account name, token or URL is in it. See `docs/SCORING.md`.
 - `timings`: `{ "<stage name>": seconds }`, rounded to 1 decimal, filled as each stage finishes (a failed or timed-out
   run also gets the stage that was running, with the time spent so far). Stage names only.
 - `candidate_name` (filled after the CV is read): the name the CV parser checked against the CV text. If it is all
@@ -677,7 +683,9 @@ The recruiter sees the status. Running code and grading are NOT part of this ste
 `GET /api/assessments/{assessment_id}`: the same fields plus `status` (`not_started`, `in_progress`, `submitted`),
 `started_at`, `submitted_at` (ISO or null), `seconds_left` (only in progress, from the server clock, rounded up; else
 null), `submitted_automatically` (true when the time ran out) and `answers_with_code` (how many questions have saved
-code that is not empty and not just the starter code). It never returns question text or answer code. It also carries
+code that is not empty and not just the starter code) and `grading_status` (`null` before the attempt is submitted, then
+`submitted`, `grading`, `graded` or `grading_incomplete`, see "Grading"). It never returns question text, answer code or a
+grade. It also carries
 `student_path` again, so the recruiter can copy the link. Unknown id: `404 assessment_not_found`.
 
 ### Student routes (`/api/student/{token}`; the token is the only credential)
@@ -699,8 +707,9 @@ word of the candidate's name (null when there is no name); the last name and e-m
 **Time.** The server clock is the only clock. A session is past its deadline at `started_at + time_limit`; a save is still
 accepted for **10 more seconds** (the constant `assessments.GRACE_SECONDS`). Any student or recruiter request that finds an
 in-progress assessment at or past `deadline + grace` submits it automatically with `submitted_automatically: true` and
-`submitted_at` = the deadline; the same check runs once for every in-progress assessment when the server starts. No
-background thread. After an automatic submit a save answers `409 time_is_up`.
+`submitted_at` = the deadline; the same check runs once for every in-progress assessment when the server starts. The
+timer itself has no thread; only grading (see "Grading") uses one background worker. After an automatic submit a save
+answers `409 time_is_up`.
 
 ### Error codes (a closed set; `{"error": {"code", "message", "retryable": false}}`)
 
@@ -719,6 +728,8 @@ background thread. After an automatic submit a save answers `409 time_is_up`.
 | 409 | `time_is_up` | a save after the grace, or after an automatic submit; a run from the deadline on |
 | 413 | `answer_too_large` | more than 100 000 characters |
 | 404 | `question_not_found` | a question id that is not in this assessment |
+| 409 | `not_submitted` | Grade again or an override before the student submitted |
+| 400 | `bad_verdict`, `bad_note` | an override whose verdict is not `pass`, `partial`, `fail` or `null`, or whose note is over 2000 characters |
 
 ### What is stored, privacy and retention
 
@@ -729,19 +740,89 @@ background thread. After an automatic submit a save answers `409 time_is_up`.
   written to a log. Logs carry assessment ids, counts and states only: never a token, a name, a question or answer code.
   Answer code is never returned by any recruiter route in this step.
 - **Retention.** Assessments and answers follow `SAVED_RESULTS_DAYS` (default 14), counted from the last activity, applied
-  at server start. An assessment that is `in_progress` is never deleted. **Decision for the owner:** with the default, a
-  submitted assessment disappears 14 days after its last activity. The later step that shows results to the recruiter will
-  need a longer retention (or a separate setting); this step does not change it.
+  at server start. An assessment that is `in_progress` is never deleted. An assessment that was **submitted** (with its
+  answers, grades, overrides and private notes) follows `SUBMITTED_RESULTS_DAYS` instead (default 90, 1 to 365; never
+  shorter than `SAVED_RESULTS_DAYS`), through the same start-up cleanup.
 - **New setting:** `ASSESSMENT_LINK_DAYS` (default 7, 1 to 30; same loader rules as the other numbers: a bad value uses
   the default with one log line that never shows the value). It is how long a link can be used to START an assessment.
 - CORS now also allows `PUT` (the autosave).
+
+### Grading
+
+Rules, prompt and score are in `docs/GRADING.md`. Grading is for the recruiter only: no student route says anything about
+it, not even whether it is running.
+
+- **When.** Right after an attempt is finalised: the student's `POST .../submit`, or the timer ending (found by any request,
+  or at server start). It runs in one background worker, one question at a time; the student's response never waits for it.
+  It starts once per attempt. The first time, every question is graded; **Grade again** only the questions that failed or
+  never finished.
+- `GET /api/assessments/{assessment_id}/grading` (200; unknown id `404 assessment_not_found`):
+
+```json
+{"assessment_id": "as_1a2b3c4d5e6f",
+ "attempts": [{
+   "status": "graded", "submitted_at": "2026-12-01T11:20:00+00:00",
+   "grading_started_at": "...", "grading_finished_at": "...",
+   "questions": [{"question_id": "q_0001", "number": 1, "kind": "fix_code", "language": "python",
+     "skill": "Python", "tier": "must_have", "weight": 3,
+     "status": "graded", "verdict": "pass", "reason": "It does what was asked.", "basis": "ran",
+     "provider": "gemini", "model": "gemini-3.6-flash", "failure": null, "finished_at": "...",
+     "override_verdict": null, "override_note": null, "override_at": null,
+     "effective_verdict": "pass", "effective_source": "ai"}],
+   "score": {"questions": [{"question_id": "q_0001", "number": 1, "weight": 3, "verdict": "pass",
+                            "source": "ai", "credit": 1.0, "points": 3.0}],
+             "total_points": 3.0, "total_weight": 3, "score": 100.0, "complete": true}}]}
+```
+
+  `status` of the attempt: `null` (not submitted), `submitted` (finalised, grading not started or queued), `grading`,
+  `graded` (every question has a verdict, from the model or from the recruiter) or `grading_incomplete` (finished with
+  at least one question without a verdict: Grade again). A question's `status` is `pending`, `graded` or `failed`
+  (`failure` is a short fixed sentence, never a provider message). `verdict` and `reason` are the model's and are never
+  overwritten. `basis` is `ran` (graded on the real output of running the student's code) or `read` (the model read the
+  code and predicted the output). `effective_verdict` is the override when there is one, else the model's. `score.score`
+  is `null` and `complete` is `false` until every question has an effective verdict.
+- `POST /api/assessments/{assessment_id}/grading/retry` (202): `{"started": true|false, "grading_status"}`. It grades only
+  the questions that failed or never finished; a graded or overridden question is not touched; nothing starts while a run
+  is queued or running (`started` false). `409 not_submitted` before the student submitted.
+- `PUT /api/assessments/{assessment_id}/questions/{question_id}/override` with `{"verdict": "pass"|"partial"|"fail"|null,
+  "note": "<optional, up to 2000 characters>"}`: sets the recruiter's own verdict (also for a question the model could not
+  grade). `{"verdict": null}` removes it and the AI verdict counts again. Returns the same view as `GET .../grading`.
+  Errors: `400 bad_request`, `400 bad_verdict`, `400 bad_note`, `404 question_not_found`, `409 not_submitted`.
+- **Added for the results screen** (all recruiter-only; a student token is not an assessment id: `404 assessment_not_found`):
+  - `GET .../grading` now also carries `candidate_name`, `job_title`, `cutoff` (number 0 to 100 or `null`), and per
+    attempt `overall_note` (string or `null`). Per question it adds `text`, `answer` (the student's final code, the
+    starter code when nothing was saved), `history` (earlier AI grades, newest first, at most 5, each
+    `{verdict, reason, basis, provider, model, finished_at}`), `regrading` (true while it is being graded again) and
+    `regrade_failed` (the last regrade failed and the earlier AI grade was kept). Reference notes are never in the response.
+  - `POST /api/assessments/{assessment_id}/questions/{question_id}/regrade` (202, `{"started", "grading_status"}`): grade
+    that one question again, also if it is graded. Overrides stay; the replaced AI grade goes to the history; a failed
+    regrade keeps the earlier grade. `404 question_not_found`, `409 not_submitted`, `409 grading_running` (a run is queued
+    or running).
+  - `POST /api/assessments/{assessment_id}/grading/regrade` (202): the same for every question. Same errors.
+  - `PUT /api/assessments/{assessment_id}/cutoff` with `{"cutoff": 0..100 | null}`: saves the marker and answers with the
+    grading view. `400 bad_cutoff` (not a number, a boolean, out of range, not finite), `400 bad_request` (any other
+    body), `409 not_submitted`. It changes no grade or score.
+  - `PUT /api/assessments/{assessment_id}/note` with `{"note": "<text>" | null}`: the overall note (trimmed; empty or null
+    removes it; at most 2000 characters). `400 bad_overall_note`, `400 bad_request`, `409 not_submitted`.
+  - New error codes: `409 grading_running`, `400 bad_cutoff`, `400 bad_overall_note`.
+  - **Stored:** one more additive table, `assessment_review (assessment_id, cutoff, note)`, created on open when missing and
+    purged with its assessment. Grades gain `history`, `regrading` and `regrade_failed` inside their JSON; older rows load
+    with those at their defaults.
+- None of these routes accepts a student token (it is not an assessment id: `404 assessment_not_found`).
+- **Stored** (additive, created on open when missing, so an older database opens unchanged): `assessment_grading` (state
+  per attempt), `assessment_grades` (one JSON grade per question) and `assessment_private` (reference notes, skill and tier
+  per question, kept apart from the student-facing snapshot). At start-up an attempt left `queued` or `running` by a
+  stopped server is closed: its open questions are failed ("Grading was interrupted ...") so it reads `grading_incomplete`.
+- **New settings:** `GRADER_PROVIDER_ORDER` (comma list, same format as `QUESTIONS_MODEL_CHAIN`; unset: the Gemini chain,
+  strongest first, then Groq as the backup when a `GROQ_API_KEY` is set) and `SUBMITTED_RESULTS_DAYS` (default 90).
 
 ## Code runner
 
 The student's Run button runs Python, plain JavaScript, C, C++ and Java in a short-lived Docker container. It is plain Docker (not
 Judge0, which needs cgroup v1). SQL runs too, against a sample database that ships with the question (see "SQL questions and the sample database").
 React, TypeScript and every other language stay "reviewed from your code". A run
-result is only shown to the student: it is **not stored** and **not graded** (grading is a later step).
+result is only shown to the student: it is **not stored**, and grading never uses it (grading runs the final code itself,
+see "Grading").
 
 ### What was found (Step 0, by reading the code before the change)
 

@@ -39,6 +39,8 @@ DEFAULT_ASSESSMENT_LINK_DAYS = 7          # how long a student link can be used 
 ASSESSMENT_LINK_DAYS_RANGE = (1, 30)
 DEFAULT_SAVED_RESULTS_DAYS = 14
 SAVED_RESULTS_DAYS_RANGE = (1, 90)
+DEFAULT_SUBMITTED_RESULTS_DAYS = 90        # assessments with a submitted attempt (and their grades) are kept this long
+SUBMITTED_RESULTS_DAYS_RANGE = (1, 365)
 DATA_DIR_VARIABLE = "SKILLVERIFY_DATA_DIR"
 DEFAULT_DATA_DIR = "_data"                 # api/_data/, next to this file
 MAX_WORKERS = 2          # jobs that run at the same time; others wait as "queued"
@@ -133,6 +135,16 @@ def load_questions_chain(environ: Mapping[str, str]) -> tuple[str, ...]:
                         [DEFAULT_GROQ_ENTRY] + gemini_default, gemini_default, "question")
 
 
+def load_grader_chain(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The chain that grades submitted answers, from GRADER_PROVIDER_ORDER (same format as QUESTIONS_MODEL_CHAIN: a
+    comma list, a plain name is a Gemini model, ``groq:<id>`` a Groq model, earlier entries first). Unset: the Gemini
+    chain exactly as ``load_model_chain`` gives it (its first, strongest entry first), then the default Groq model as
+    the backup. Without a GROQ_API_KEY every ``groq:`` entry is dropped silently."""
+    gemini_default = list(load_model_chain(environ))
+    return _mixed_chain(environ, (environ.get("GRADER_PROVIDER_ORDER") or "").strip(),
+                        gemini_default + [DEFAULT_GROQ_ENTRY], gemini_default, "grader")
+
+
 def load_reading_chain(environ: Mapping[str, str]) -> tuple[str, ...]:
     """The chain that reads the CV and the job description, from READING_MODEL_CHAIN (same format as
     QUESTIONS_MODEL_CHAIN). Unset: the Gemini chain exactly as ``load_model_chain`` gives it. Groq is NEVER in the
@@ -158,6 +170,7 @@ _SETTINGS = (  # (key in the limits dict, environment variable, default, allowed
      QUESTIONS_MAX_OUTPUT_TOKENS_RANGE),
     ("assessment_link_days", "ASSESSMENT_LINK_DAYS", DEFAULT_ASSESSMENT_LINK_DAYS, ASSESSMENT_LINK_DAYS_RANGE),
     ("saved_results_days", "SAVED_RESULTS_DAYS", DEFAULT_SAVED_RESULTS_DAYS, SAVED_RESULTS_DAYS_RANGE),
+    ("submitted_results_days", "SUBMITTED_RESULTS_DAYS", DEFAULT_SUBMITTED_RESULTS_DAYS, SUBMITTED_RESULTS_DAYS_RANGE),
 )
 
 
@@ -241,6 +254,10 @@ def assessment_link_days() -> int:
 
 def saved_results_days() -> int:
     return limits()["saved_results_days"]
+
+
+def submitted_results_days() -> int:
+    return limits()["submitted_results_days"]
 
 
 def data_dir() -> Path:

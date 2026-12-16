@@ -23,6 +23,7 @@ from skillverify import is_valid_username
 
 from api import errors, pipeline, settings
 from api.assessments import AssessmentError, AssessmentManager
+from api.grading import Grader
 from api.jobs import JobManager, StoreFullError
 from api.questions import QuestionError, QuestionManager
 from api.runner import NullRunner
@@ -107,18 +108,22 @@ def create_app(deps: Optional[pipeline.Dependencies] = None) -> FastAPI:
     question_chain = deps.question_chain
     questions = QuestionManager(manager, deps)
     runner = deps.runner if deps.runner is not None else NullRunner()
-    assessments = AssessmentManager(manager, questions, deps.store, runner)
+    assessments = AssessmentManager(manager, questions, deps.store, runner,
+                                    Grader(deps, runner) if deps.grading_enabled else None)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         if deps.store is not None:  # server start: saved results older than SAVED_RESULTS_DAYS are deleted
             deps.store.purge(settings.saved_results_days())
-            assessments.purge(settings.saved_results_days())
+            # a submitted assessment (with its grades) outlives the usual limit, never the other way round
+            assessments.purge(settings.saved_results_days(),
+                              max(settings.saved_results_days(), settings.submitted_results_days()))
         assessments.recover()  # an assessment that ran out of time while the server was down is submitted now
         await run_in_threadpool(runner.cleanup)  # containers a crash left behind (a failure is only logged)
         yield
         manager.shutdown()
         questions.shutdown()
+        assessments.shutdown()
 
     app = FastAPI(title="SkillVerify API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.jobs = manager
@@ -252,6 +257,35 @@ def create_app(deps: Optional[pipeline.Dependencies] = None) -> FastAPI:
     @app.get("/api/assessments/{assessment_id}")
     async def get_assessment(assessment_id: str):
         return assessments.status(assessment_id)
+
+    # The grades are for the recruiter only. They are reached by the assessment id; a student token opens none of them.
+    @app.get("/api/assessments/{assessment_id}/grading")
+    async def get_grading(assessment_id: str):
+        return assessments.grading_results(assessment_id)
+
+    @app.post("/api/assessments/{assessment_id}/grading/retry", status_code=202)
+    async def grade_again(assessment_id: str):
+        return assessments.grade_again(assessment_id)
+
+    @app.post("/api/assessments/{assessment_id}/grading/regrade", status_code=202)
+    async def regrade_all(assessment_id: str):
+        return assessments.regrade(assessment_id)
+
+    @app.post("/api/assessments/{assessment_id}/questions/{question_id}/regrade", status_code=202)
+    async def regrade_one(assessment_id: str, question_id: str):
+        return assessments.regrade(assessment_id, question_id)
+
+    @app.put("/api/assessments/{assessment_id}/cutoff")
+    async def set_cutoff(assessment_id: str, request: Request):
+        return assessments.set_cutoff(assessment_id, await _json_body(request))
+
+    @app.put("/api/assessments/{assessment_id}/note")
+    async def set_overall_note(assessment_id: str, request: Request):
+        return assessments.set_overall_note(assessment_id, await _json_body(request))
+
+    @app.put("/api/assessments/{assessment_id}/questions/{question_id}/override")
+    async def override_verdict(assessment_id: str, question_id: str, request: Request):
+        return assessments.override(assessment_id, question_id, await _json_body(request))
 
     @app.get("/api/student/{token}")
     async def student_get(token: str):

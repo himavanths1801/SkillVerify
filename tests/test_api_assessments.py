@@ -12,7 +12,7 @@ from api.assessments import AssessmentError, language_of
 CREATE_KEYS = {"assessment_id", "status", "student_path", "expires_at", "time_limit_minutes", "question_count",
                "candidate_name", "job_title"}
 STATUS_KEYS = CREATE_KEYS | {"started_at", "submitted_at", "seconds_left", "submitted_automatically",
-                             "answers_with_code"}
+                             "answers_with_code", "grading_status"}
 
 
 @pytest.fixture

@@ -22,7 +22,7 @@ from skillverify.taxonomy import TaxonomyError
 from skillverify.taxonomy_extra import load_extended_taxonomy, promote_label_items
 from skillverify.tech_scanner import TechScannerError
 
-from api import errors, meta, pacing, reading, repocap, settings, storage
+from api import errors, gitevidence, meta, pacing, reading, repocap, settings, storage
 from api.models import ModelChain
 from api.runner import DockerRunner, Runner
 from skillverify_questions.gemini_questions import QuestionGemini
@@ -78,6 +78,16 @@ class Dependencies:
     question_provider_factory: Optional[Callable[..., Any]] = None
     # Runs the student's code (Python and JavaScript, in Docker). None: no runner, the Run button stays off.
     runner: Optional[Runner] = None
+    # Grades submitted answers (api/grading.py). False: nothing is graded (tests that do not exercise grading).
+    grading_enabled: bool = True
+    # The grader's own model chain (GRADER_PROVIDER_ORDER). None: it shares the question writer's chain.
+    grader_chain: Optional[ModelChain] = None
+    # (validator) -> the function the Git evidence check uses to ask GitHub for the candidate's own commits in a repo.
+    git_fetch_factory: Callable[[Any], Callable[[str, str, str], list]] = gitevidence.validator_fetcher
+
+    @property
+    def grading_chain(self) -> ModelChain:
+        return self.grader_chain if self.grader_chain is not None else self.question_chain
 
     @property
     def question_chain(self) -> ModelChain:
@@ -101,6 +111,7 @@ def default_dependencies() -> Dependencies:
             validator, taxonomy=taxonomy, max_repos=settings.scan_max_repos()),
         chain=ModelChain(loader=settings.load_reading_chain),  # reads the CV and job description (Gemini unless the owner adds Groq)
         questions_chain=ModelChain(loader=settings.load_questions_chain),
+        grader_chain=ModelChain(loader=settings.load_grader_chain),
         store=storage.Store(settings.data_dir),  # opens the file the first time it is used, never on import
         runner=DockerRunner(),  # talks to Docker only when asked (never on import)
     )
@@ -155,7 +166,7 @@ def _check_parsed(result: Any, unreadable: str, what: str) -> dict:
 
 
 def _github_evidence(username: str, deps: Dependencies, set_stage: Callable[[str], None],
-                     publish: Optional[Callable[..., None]] = None) -> dict:
+                     publish: Optional[Callable[..., None]] = None, used: Optional[dict] = None) -> dict:
     """The validator result plus its ``tech_stack``, exactly like the saved file of run_tech_scan_ext.py.
 
     GitHub failures are plain errors: no retries, no fallback, never a partial score.
@@ -165,6 +176,8 @@ def _github_evidence(username: str, deps: Dependencies, set_stage: Callable[[str
         taxonomy = load_extended_taxonomy()
         validator = deps.validator_factory()
         scanner = deps.scanner_factory(validator, taxonomy)
+        if used is not None:
+            used["validator"] = validator  # the Git evidence check asks GitHub through the same authenticated session
     except (GitHubConfigError, TaxonomyError, TechScannerError):
         raise errors.PipelineError(errors.INTERNAL_ERROR) from None
     cap = settings.scan_max_repos()
@@ -190,6 +203,19 @@ def _github_evidence(username: str, deps: Dependencies, set_stage: Callable[[str
     if not isinstance(tech, dict) or tech.get("status") in ("error", "skipped"):
         raise errors.PipelineError(errors.GITHUB_UNAVAILABLE)
     return {**validation, "tech_stack": tech}
+
+
+def _git_evidence(jd_result: dict, github_result: Optional[dict], deps: Dependencies, used: dict,
+                  publish: Callable[..., None]) -> tuple[Optional[gitevidence.GitEvidence], Optional[dict]]:
+    """(the check's result or None, the GitHub evidence to score). Nothing happens, and no request is made, unless the
+    job lists Git and there is usable GitHub evidence. A failed check changes nothing."""
+    if (not gitevidence.wanted(jd_result) or not isinstance(github_result, dict) or github_result.get("status") != "ok"
+            or not isinstance(github_result.get("tech_stack"), dict) or "validator" not in used):
+        return None, github_result
+    git = gitevidence.check_git_evidence(github_result, fetch_commit_page=deps.git_fetch_factory(used["validator"]))
+    publish(git_evidence=git.to_dict())
+    scored = gitevidence.with_git_item(github_result, git) if git.outcome == gitevidence.CONFIRMED else github_result
+    return git, scored
 
 
 _MODEL_NOT_FOUND = reading.MODEL_NOT_FOUND
@@ -252,12 +278,17 @@ def _run(inputs: JobInputs, deps: Dependencies, set_stage: Callable[[str], None]
     # 3. GitHub: the username the user typed, else the one found in the CV, else none.
     cv_username = (cv_result.get("github") or {}).get("username")
     username = inputs.github_username or cv_username
-    github_result = _github_evidence(username, deps, set_stage, publish) if username else None
+    used: dict = {}
+    github_result = _github_evidence(username, deps, set_stage, publish, used) if username else None
+
+    # 3b. Git evidence (only when the job lists Git): the candidate's own commits. Only a COPY of the evidence with a
+    # Git item goes to the score; the raw ``github_result`` is what gets stored and what the question writer receives.
+    _, scored = _git_evidence(jd_result, github_result, deps, used, publish)
 
     # 4. Score. A username typed by the user is used even if the CV names another (the score flags it).
     set_stage(STAGE_SCORING)
     try:
-        result = score_candidate(jd_result, cv_result, github_result,
+        result = score_candidate(jd_result, cv_result, scored,
                                  allow_github_mismatch=inputs.github_username is not None)
     except (ScoringConfigError, TaxonomyError):
         raise errors.PipelineError(errors.INTERNAL_ERROR) from None

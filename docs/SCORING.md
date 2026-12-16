@@ -3,7 +3,9 @@
 How well a candidate's **CV claims**, checked against their **real GitHub work**, match one **job description**.
 It is a pure, offline calculation: no LLM, no network, no GitHub call. It only reads JSON saved by Steps 1-4, so the same
 inputs always give the same score. **It produces a score and an evidence trail for a human interviewer. It never produces a
-hiring verdict: there is no pass/fail, no threshold, and no "recommended" label anywhere.**
+hiring verdict: there is no automatic pass/fail and no "recommended" label anywhere. The recruiter can set a cut-off
+(0 to 100) that is drawn as a marker on the score bar with a neutral "Above cut-off" / "Below cut-off" line (equal counts
+as above); until they set one the bar shows a "Suggested cut-off" of 35. The cut-off never changes a score.**
 
 ## The locked formula
 ```
@@ -17,7 +19,7 @@ This is a custom original model. Everything else in the output (second figures, 
 score and never changes it. Arithmetic uses exact decimals; the score is rounded half up to one decimal.
 
 **Worked example.** JD: must-have Python, SQL, Docker; nice-to-have Git, Tableau (total weight 3+3+3+1+1 = 11). The CV claims
-Python, SQL, Git and Tableau. GitHub: Python strong, Git medium, SQL not found on a complete scan, Docker not found, Tableau cannot be
+Python, SQL, Git and Tableau. GitHub: Python strong, Git medium (from the API's Git commit check, see below), SQL not found on a complete scan, Docker not found, Tableau cannot be
 checked on GitHub. Credits: Python 1.0, SQL 0.5, Docker 0 (not claimed), Git 1.0, Tableau 0.5. Points 3 + 1.5 + 0 + 1 + 0.5 = **6.0 of 11 = 54.5**.
 With 2:1 weights the total is 8 (2+2+2+1+1) and the points 4.5, giving 56.3. With `NOT_DETECTABLE_CREDIT = None` Tableau leaves
 the calculation (5.5 of 10 = 55.0).
@@ -49,6 +51,31 @@ The real `compare_claimed_skills` (Step 1 extension) is run once over all JD ski
 | claimed, not found but the scan was incomplete | `CREDIT_CLAIMED_UNCONFIRMED` | `scan_incomplete` |
 | claimed, GitHub cannot show it | `NOT_DETECTABLE_CREDIT` (`None`: left out) | `not_detectable` |
 | anything else | `CREDIT_CLAIMED_UNCONFIRMED` | `unconfirmed` |
+
+### What the page calls each row
+The Score page turns the `reason` / `github_status` / `basis` of a row into one of five labels. The credit is the one in the table above.
+
+| label | when | credit |
+|---|---|---|
+| Found in code | claimed and confirmed (`confirmed`) | 1.0 |
+| **Not found in code** | claimed, the scanner can look for the skill, the scan was **complete** and nothing was found (`reason` `not_found_on_github`, `github_status` `not_found`, `basis` `full_scan`). Credit stays 0.5, not 0, because the scanner can miss things: a must-have gives 1.5 points, a nice-to-have 0.5. | 0.5 |
+| Needs a look | weak evidence (`weak_evidence`), an incomplete scan (`scan_incomplete`, or a not-found with `basis` other than `full_scan`), or `unconfirmed` | 0.5 |
+| Not checked | the scanner cannot see this kind of skill (`not_detectable`) | 0.5 |
+| Not claimed | not on the CV | 0 |
+
+This is only a label: no weight or credit changed. Before this label a complete-scan "not found" read "Needs a look".
+
+### Git (checked by the API, not by Phase 1)
+Phase 1 cannot see Git (no file or package shows it) and counts commits only in the last 180 days, so on its own a claimed Git is
+`not_detectable` at 0.5. When the job lists Git, `api/gitevidence.py` checks the candidate's own commits and the pipeline scores a
+COPY of the GitHub evidence (the stored and question-writer copy is never changed):
+- the pool is the candidate's non-fork repos owned by their account;
+- free confirmation: a pool repo with `commits_in_window > 0` and `last_commit_source` `user_commits`; otherwise one request per repo
+  (`GET /repos/{owner}/{repo}/commits?author={login}&per_page=1`, newest first, at most `MAX_REPOS_CHECKED` = 10, no date limit);
+- `confirmed`: Git gets a found item, so it scores like any found skill (1.0). `not_found`: the check ran in full and found no own commit
+  (or there is no repo of their own): the row keeps 0.5 and the page shows **Not found in code** (the marker is `meta.git_evidence.outcome`;
+  the score row is unchanged). `unavailable`: any failure, or more repos than the cap with nothing found: nothing changes, Git stays
+  Not checked at 0.5. A failed check is never reported as "not found".
 
 A skill that is **not claimed but found on GitHub** gets credit 0 (locked rule) and is listed in `hidden_strengths` for the interviewer.
 **A skill missing because the scan was incomplete is never treated as a failed claim**: it gets the unconfirmed credit, not 0.

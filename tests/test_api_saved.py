@@ -52,14 +52,15 @@ class FakeDisk:
         return self.now
 
 
-def build(make_env, clock, directory, scripts=None, disk=None, entries=CHAIN, runner=None):
+def build(make_env, clock, directory, scripts=None, disk=None, entries=CHAIN, runner=None, **env_kwargs):
     fleet, files = Fleet(), shop_files()
     for name, script in (scripts or {}).items():
         fleet.providers[name] = Scripted(script)
     store = Store(directory, clock=disk or FakeDisk())
     chain, qchain = ModelChain(CHAIN, clock=clock), ModelChain(entries, clock=clock)
     env = make_env(provider_factory=fleet.make, chain=chain, questions_chain=qchain, files_factory=lambda: files,
-                   validator=FakeValidator(validation()), scanner=FakeScanner(scan()), store=store, runner=runner)
+                   validator=FakeValidator(validation()), scanner=FakeScanner(scan()), store=store, runner=runner,
+                   **env_kwargs)
     world = World(env, fleet, files, clock, chain)
     world.store, world.qchain = store, qchain
     return world
@@ -569,7 +570,8 @@ def test_nothing_sensitive_is_in_the_database(make_env, clock, folder, monkeypat
     assert "SECRET" not in dump
     tables = {row[0] for row in sqlite3.connect(str(folder / FILE_NAME)).execute(
         "SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert tables == {"analyses", "question_runs", "file_cache", "reading_cache", "assessments", "assessment_answers"}  # nothing else is kept
+    assert tables == {"analyses", "question_runs", "file_cache", "reading_cache", "assessments", "assessment_answers",
+                      "assessment_grading", "assessment_grades", "assessment_private", "assessment_review"}  # nothing else is kept
     with sqlite3.connect(str(folder / FILE_NAME)) as raw:
         columns = [row[1] for row in raw.execute("PRAGMA table_info(analyses)")]
     assert columns == ["id", "created", "result", "meta", "evidence"]  # no CV text, no job description text
